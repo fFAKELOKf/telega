@@ -317,12 +317,8 @@ async def page_media(
             query = query.join(ranked, Media.id == ranked.c.media_id).add_columns(ranked.c.distance)
             criteria.append(ranked.c.distance <= SIMILAR_LIMIT)
             ordering = (ranked.c.distance, *ordering)
-        duplicate_mode = (
-            not similarity
-            and isinstance(filters, LibraryFilters)
-            and (filters.duplicates or filters.duplicate_of is not None)
-        )
-        if duplicate_mode:
+        library_groups = not similarity and isinstance(filters, LibraryFilters)
+        if library_groups:
             visible = predicate(account_id, None, Filters(), db.fts)
             kind = attachment_kind()
             file_id = Media.telegram_document_id
@@ -343,8 +339,29 @@ async def page_media(
                     raise HTTPException(404, "Файл для сравнения не найден.")
                 groups = groups.where(file_id == seed[0], kind == seed[1])
             duplicates = groups.group_by(file_id, kind).having(func.count() > 1).subquery()
+            if filters.duplicate_of is None:
+                # Rank only matching occurrences. Missing Telegram IDs remain individual files.
+                ranked = (
+                    select(
+                        Media.id.label("media_id"),
+                        func.row_number()
+                        .over(
+                            partition_by=(file_id, kind, case((file_id.is_(None), Media.id))),
+                            order_by=ordering,
+                        )
+                        .label("position"),
+                    )
+                    .where(*criteria)
+                    .subquery()
+                )
+                query = query.join(
+                    ranked, (Media.id == ranked.c.media_id) & (ranked.c.position == 1)
+                )
+                criteria = []
             query = query.join(
-                duplicates, (file_id == duplicates.c.file_id) & (kind == duplicates.c.kind)
+                duplicates,
+                (file_id == duplicates.c.file_id) & (kind == duplicates.c.kind),
+                isouter=not (filters.duplicates or filters.duplicate_of is not None),
             )
             query = query.add_columns(duplicates.c.copies)
         query = query.where(*criteria)
@@ -363,7 +380,7 @@ async def page_media(
         values = media_info(row[0], row[1])
         if similarity:
             values["similarity"] = round(100 * (1 - row[2] / HASH_BITS))
-        if duplicate_mode:
+        if library_groups and row[2] is not None:
             values["duplicate_count"] = row[2]
         items.append(values)
     return {

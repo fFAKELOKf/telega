@@ -608,10 +608,27 @@ async def test_library_search_and_duplicate_visibility(indexed):
     result = await client.get("/api/media?duplicates=true&limit=1")
     assert result.status_code == 200, result.text
     first = result.json()
-    assert first["total"] == 2 and first["next_offset"] == 1
+    assert first["total"] == 1 and first["next_offset"] is None
     assert first["items"][0]["duplicate_count"] == 2
     filtered = (await client.get("/api/media?duplicates=true&q=архиве")).json()
     assert filtered["total"] == 1 and filtered["items"][0]["duplicate_count"] == 2
+    assert filtered["items"][0]["message_id"] == 11
+    unfiltered = (await client.get("/api/media")).json()
+    assert unfiltered["total"] == 9
+    assert {item["message_id"] for item in unfiltered["items"]} == {5, 6, 7, 8, 9, 12, 14, 17, 18}
+    assert (
+        next(item for item in unfiltered["items"] if item["message_id"] == 7)["duplicate_count"]
+        == 2
+    )
+    oldest = (await client.get("/api/media?duplicates=true&sort=date&order=asc")).json()
+    assert [item["message_id"] for item in oldest["items"]] == [11]
+    library_first = (await client.get("/api/media?limit=5")).json()
+    library_second = (await client.get("/api/media?limit=5&offset=5")).json()
+    assert library_first["next_offset"] == 5 and library_second["next_offset"] is None
+    assert [item["id"] for item in library_first["items"] + library_second["items"]] == [
+        item["id"] for item in unfiltered["items"]
+    ]
+
     copies = (await client.get(f"/api/media?duplicate_of={source_id}")).json()
     assert {item["message_id"] for item in copies["items"]} == {7, 11}
     assert (await client.get(f"/api/media?duplicate_of={photo_id}")).json()["total"] == 0

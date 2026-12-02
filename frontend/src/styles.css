@@ -1329,3 +1329,19 @@ label:has(> select) {
   overflow: auto;
   white-space: pre-wrap;
 }
+
+.progress-top > div:first-child:has(.index-preview-option) {
+  flex-wrap: wrap;
+}
+.progress-top label.index-preview-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.index-preview-option input {
+  width: auto;
+  min-height: 0;
+  accent-color: var(--accent);
+}

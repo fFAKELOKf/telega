@@ -756,3 +756,124 @@ def test_photo_thumbnail_never_uses_largest_size():
     assert select_thumbnail(SimpleNamespace(document=None, photo=photo)) is preview
     photo.sizes = [largest, equivalent]
     assert select_thumbnail(SimpleNamespace(document=None, photo=photo)) is None
+
+
+async def test_bulk_index_queue_survives_restart(tmp_path):
+    config = Config(data_dir=tmp_path)
+    fake = FakeTelegram()
+    fake.history[CHANNEL_ID] = [empty_message(i) for i in range(PAGE + 4, 0, -1)]
+    fake.stop_at = 4
+    fake.release = asyncio.Event()
+    async with running(config, fake) as (client, _):
+        await login(client)
+        start = await client.post("/api/indexing/queue")
+        assert start.status_code == 200, start.text
+        assert start.json() == {"queued": 4}
+        await asyncio.wait_for(fake.started.wait(), 3)
+        before = (await client.get("/api/indexing/queue")).json()
+        assert before["total"] == 4 and before["complete"] == 0
+        assert before["statuses"] == {"queued": 3, "running": 1}
+        assert before["current"]["title"] == "Общий архив"
+        assert before["current"]["processed_messages"] == PAGE
+        assert (await client.post("/api/indexing/queue")).json() == {"queued": 0}
+        assert len([call for call in fake.calls if call[0] == "scan"]) == 1
+    restored = FakeTelegram()
+    restored.history[CHANNEL_ID] = fake.history[CHANNEL_ID]
+    async with running(config, restored) as (client, _):
+        assert (await client.get("/api/auth/status")).json()["state"] == "authorized"
+        resumed = await wait_for_job(client, before["current"]["id"])
+        assert resumed["processed_messages"] == PAGE + 4
+        for _ in range(100):
+            status = (await client.get("/api/indexing/queue")).json()
+            if status["complete"] == 4:
+                break
+            await asyncio.sleep(0.025)
+        assert status["complete"] == 4 and status["current"] is None
+        assert status["statuses"] == {"done": 4}
+        assert [call[1] for call in restored.calls if call[0] == "scan"] == [5, 0, 0, 0]
+        assert (await client.post("/api/indexing/queue")).json() == {"queued": 0}
+        chats = (await client.get("/api/chats?archived=true")).json()["items"]
+        assert len(chats) == 1 and chats[0]["history_complete"]
+        assert not restored.offsets
+
+
+async def test_bulk_queue_finishes_history_after_running_partial_job(app_context):
+    client, app = app_context
+    await login(client)
+    chat = await select_chat(client)
+    fake = app.state.telegram.client
+    fake.stop_at = 9
+    fake.release = asyncio.Event()
+    job = (
+        await client.post(
+            f"/api/chats/{chat['id']}/index",
+            json={"mode": "latest", "limit": 1},
+        )
+    ).json()
+    await asyncio.wait_for(fake.started.wait(), 3)
+    assert (await client.post("/api/indexing/queue")).json() == {"queued": 4}
+    assert (await client.post("/api/indexing/queue")).json() == {"queued": 0}
+    fake.release.set()
+    await wait_for_job(client, job["id"])
+    for _ in range(100):
+        status = (await client.get("/api/indexing/queue")).json()
+        if status["complete"] == 4:
+            break
+        await asyncio.sleep(0.025)
+    assert status["complete"] == 4
+    chat_state = (await client.get(f"/api/chats/{chat['id']}")).json()
+    assert chat_state["history_complete"]
+    assert chat_state["job"]["mode"] == "full"
+
+
+async def test_bulk_queue_indexes_previews_after_chats_and_resumes(tmp_path, monkeypatch):
+    config = Config(data_dir=tmp_path)
+    fake = FakeTelegram()
+    fake.stop_at = 9
+    fake.release = asyncio.Event()
+    second_requested = asyncio.Event()
+    release_thumbnail = asyncio.Event()
+    original_download = fake.download_media
+
+    async def download_preview(message, *, file, thumb):
+        assert thumb is not None and file is bytes
+        if fake.thumbnails == 1:
+            second_requested.set()
+            await release_thumbnail.wait()
+        return await original_download(message, file=file, thumb=thumb)
+
+    async def sample(path):
+        return ["0" * 32]
+
+    monkeypatch.setattr(fake, "download_media", download_preview)
+    monkeypatch.setattr("app.local_analysis.sample", sample)
+
+    async with running(config, fake) as (client, app):
+        result = await login(client)
+        account_id = result["account"]["id"]
+        queued = await client.post("/api/indexing/queue", json={"include_previews": True})
+        assert queued.json() == {"queued": 4, "previews_queued": True}
+        await asyncio.wait_for(fake.started.wait(), 3)
+        preview_status = (await client.get("/api/media/preview-analysis/queue")).json()
+        assert preview_status["status"] == "queued"
+        assert fake.thumbnails == 0
+        fake.release.set()
+        await asyncio.wait_for(second_requested.wait(), 5)
+        state = await app.state.preview_queue.state(account_id)
+        assert state.status == "running" and state.indexed == 1 and state.pending_media_id
+        assert (await client.get("/api/indexing/queue")).json()["complete"] == 4
+        assert not fake.offsets
+
+    restored = FakeTelegram()
+    async with running(config, restored) as (client, app):
+        assert (await client.get("/api/auth/status")).json()["state"] == "authorized"
+        for _ in range(150):
+            preview_status = (await client.get("/api/media/preview-analysis/queue")).json()
+            if preview_status["status"] == "done":
+                break
+            await asyncio.sleep(0.025)
+        assert preview_status["status"] == "done"
+        assert preview_status["indexed"] == 3 and preview_status["failed"] == 0
+        assert restored.thumbnails == 2
+        assert not restored.offsets
+        assert not list((app.state.cache.root / "downloads").iterdir())

@@ -177,6 +177,7 @@ class Indexer:
                         Chat.available.is_(True),
                         Job.status.in_(WORKING),
                     )
+                    .order_by((Job.status == "queued"), Job.id)
                 )
                 for job_id in result:
                     self.spawn(job_id)
@@ -185,6 +186,92 @@ class Indexer:
         task = self.tasks.get(job_id)
         if task is None or task.done():
             self.tasks[job_id] = asyncio.create_task(self.run(job_id))
+
+    @staticmethod
+    def new_job(chat: Chat, request: IndexRequest) -> Job:
+        chat.indexing_status = "queued"
+        return Job(
+            chat_id=chat.id,
+            mode=request.mode,
+            options=request.model_dump(mode="json"),
+            baseline=chat.last_message_id if request.mode == "incremental" else 0,
+            status="queued",
+        )
+
+    async def start_all(self, account_id: int) -> dict:
+        async with self.control:
+            if self.telegram.authorized()[0].id != account_id:
+                raise HTTPException(409, "Аккаунт сменился.")
+            async with self.db.sessions.begin() as session:
+                partial = await session.scalars(
+                    select(Job)
+                    .join(Chat)
+                    .where(
+                        Chat.account_id == account_id,
+                        Chat.available.is_(True),
+                        Chat.history_complete.is_(False),
+                        Job.status.in_(WORKING),
+                        or_(
+                            Job.mode.in_(("latest", "period")),
+                            (Job.mode == "incremental") & (Job.baseline > 0),
+                        ),
+                    )
+                )
+                follow_up = 0
+                for job in partial:
+                    if not job.options.get("finish_history"):
+                        job.options = {**job.options, "finish_history": True}
+                        follow_up += 1
+                active = select(Job.id).where(Job.chat_id == Chat.id, Job.status.in_(OPEN)).exists()
+                chats = await session.scalars(
+                    select(Chat)
+                    .where(
+                        Chat.account_id == account_id,
+                        Chat.available.is_(True),
+                        Chat.history_complete.is_(False),
+                        ~active,
+                    )
+                    .order_by(Chat.favorite.desc(), Chat.archived, Chat.id)
+                )
+                jobs = [self.new_job(chat, IndexRequest()) for chat in chats]
+                session.add_all(jobs)
+            for job in jobs:
+                self.spawn(job.id)
+            return {"queued": len(jobs) + follow_up}
+
+    async def queue_status(self, account_id: int) -> dict:
+        visible = (Chat.account_id == account_id, Chat.available.is_(True))
+        async with self.db.sessions() as session:
+            counts = (
+                await session.execute(
+                    select(
+                        Chat.indexing_status,
+                        func.count().label("total"),
+                        func.count().filter(Chat.history_complete.is_(True)).label("complete"),
+                    )
+                    .where(*visible)
+                    .group_by(Chat.indexing_status)
+                )
+            ).all()
+            current = (
+                await session.execute(
+                    select(Chat.title, Job)
+                    .select_from(Job)
+                    .join(Chat, Job.chat_id == Chat.id)
+                    .where(
+                        *visible,
+                        Job.status.in_(("running", "waiting")),
+                    )
+                    .order_by(Job.id)
+                    .limit(1)
+                )
+            ).one_or_none()
+        return {
+            "total": sum(row.total for row in counts),
+            "complete": sum(row.complete for row in counts),
+            "statuses": {row.indexing_status: row.total for row in counts},
+            "current": {"title": current[0], **job_info(current[1])} if current else None,
+        }
 
     async def start(self, account_id: int, chat_id: int, request: IndexRequest) -> dict:
         async with self.control:
@@ -201,15 +288,8 @@ class Indexer:
                 )
                 if existing:
                     return job_info(existing)
-                job = Job(
-                    chat_id=chat.id,
-                    mode=request.mode,
-                    options=request.model_dump(mode="json"),
-                    baseline=chat.last_message_id if request.mode == "incremental" else 0,
-                    status="queued",
-                )
+                job = self.new_job(chat, request)
                 session.add(job)
-                chat.indexing_status = "queued"
                 await session.flush()
             self.spawn(job.id)
             return job_info(job)
@@ -379,32 +459,39 @@ class Indexer:
             job.newest_message_id = max(job.newest_message_id, messages[0])
 
     async def complete(self, job_id: int) -> None:
-        async with self.db.sessions.begin() as session:
-            job = await session.get(Job, job_id)
-            chat = await session.get(Chat, job.chat_id)
-            covers_all = job.mode == "full" or (job.mode == "incremental" and job.baseline == 0)
-            if covers_all:
-                await session.execute(
-                    update(Media)
-                    .where(
-                        Media.chat_id == chat.id,
-                        Media.is_deleted.is_(False),
-                        Media.updated_at <= job.started_at,
-                        or_(Media.last_seen_job_id.is_(None), Media.last_seen_job_id != job.id),
+        async with self.control:
+            successor = None
+            async with self.db.sessions.begin() as session:
+                job = await session.get(Job, job_id)
+                chat = await session.get(Chat, job.chat_id)
+                covers_all = job.mode == "full" or (job.mode == "incremental" and job.baseline == 0)
+                if covers_all:
+                    await session.execute(
+                        update(Media)
+                        .where(
+                            Media.chat_id == chat.id,
+                            Media.is_deleted.is_(False),
+                            Media.updated_at <= job.started_at,
+                            or_(Media.last_seen_job_id.is_(None), Media.last_seen_job_id != job.id),
+                        )
+                        .values(is_deleted=True, updated_at=now())
                     )
-                    .values(is_deleted=True, updated_at=now())
-                )
-                chat.history_complete = True
-                chat.indexed_messages_count = job.processed_messages
-            elif job.mode == "incremental":
-                chat.indexed_messages_count += job.processed_messages
-            else:
-                chat.indexed_messages_count = max(
-                    chat.indexed_messages_count, job.processed_messages
-                )
-            if job.mode in {"full", "incremental"} or (
-                job.mode == "latest" and chat.last_message_id == 0
-            ):
-                chat.last_message_id = max(chat.last_message_id, job.newest_message_id)
-            job.status = chat.indexing_status = "done"
-            job.finished_at = chat.last_sync_at = now()
+                    chat.history_complete = True
+                    chat.indexed_messages_count = job.processed_messages
+                elif job.mode == "incremental":
+                    chat.indexed_messages_count += job.processed_messages
+                else:
+                    chat.indexed_messages_count = max(
+                        chat.indexed_messages_count, job.processed_messages
+                    )
+                if job.mode in {"full", "incremental"} or (
+                    job.mode == "latest" and chat.last_message_id == 0
+                ):
+                    chat.last_message_id = max(chat.last_message_id, job.newest_message_id)
+                job.status = chat.indexing_status = "done"
+                job.finished_at = chat.last_sync_at = now()
+                if job.options.get("finish_history") and not chat.history_complete:
+                    successor = self.new_job(chat, IndexRequest())
+                    session.add(successor)
+            if successor is not None:
+                self.spawn(successor.id)

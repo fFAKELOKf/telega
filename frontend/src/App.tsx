@@ -35,10 +35,11 @@ import { useDeferredValue, useEffect, useRef, useState } from "react";
 import { errorText, params, request } from "./api";
 import { FilterDialog } from "./components/Filters";
 import { Gallery, MediaDetails, type View } from "./components/Gallery";
-import { AnalysisBatch } from "./components/LocalAnalysis";
+import { AnalysisBatch, PreviewQueuePanel } from "./components/LocalAnalysis";
 import { Login } from "./components/Login";
 import {
   activeJobs,
+  BulkIndexing,
   IndexDialog,
   type IndexOptions,
   IndexProgress,
@@ -665,6 +666,7 @@ function Workspace({
                   </Button>
                 </div>
               )}
+              {allChats && !duplicates && !similarTo && <BulkIndexing />}
               {similarTo && (
                 <Button
                   className="back-to-duplicates"
@@ -819,8 +821,8 @@ function Workspace({
                 >
                   Текст в файлах
                 </Button>
-                {allChats && <AnalysisBatch mode="preview" />}
-                {allChats && !similarTo && <AnalysisBatch mode="text" />}
+                {allChats && <PreviewQueuePanel />}
+                {allChats && !similarTo && <AnalysisBatch />}
               </div>
               <div className="gallery-toolbar">
                 <div className="type-tabs">
@@ -936,7 +938,9 @@ function Workspace({
                       ? "Результаты появятся по мере индексации."
                       : similarTo
                         ? "Нажмите «Индексировать превью», чтобы добавить миниатюры других файлов."
-                        : "Измените фильтры или проиндексируйте историю чата."
+                        : allChats
+                          ? "Измените фильтры или запустите индексацию чатов."
+                          : "Измените фильтры или проиндексируйте историю чата."
                   }
                 />
               )}

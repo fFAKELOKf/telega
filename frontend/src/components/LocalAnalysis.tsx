@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { errorText, request } from "../api";
+import { statusNames } from "../format";
 import type { Media } from "../types";
 import { Button } from "./ui";
 
@@ -81,9 +82,8 @@ export function FindSimilar({
   );
 }
 
-export function AnalysisBatch({ mode }: { mode: "preview" | "text" }) {
+export function AnalysisBatch() {
   const client = useQueryClient();
-  const preview = mode === "preview";
   const controller = useRef<AbortController | null>(null);
   const [running, setRunning] = useState(false);
   const [status, setStatus] = useState("");
@@ -94,33 +94,28 @@ export function AnalysisBatch({ mode }: { mode: "preview" | "text" }) {
     const task = new AbortController();
     controller.current = task;
     setRunning(true);
-    setStatus(
-      preview ? "Индексируем миниатюры…" : "Обрабатываем сохранённые копии…",
-    );
+    setStatus("Обрабатываем сохранённые копии…");
     setError("");
     let after = 0;
     let finished = 0;
     let failed = 0;
-    let skipped = 0;
     const summary = () =>
-      `Обработано: ${finished}${skipped ? `. Пропущено: ${skipped}` : ""}${failed ? `. Ошибок: ${failed}` : ""}.`;
+      `Обработано: ${finished}${failed ? `. Ошибок: ${failed}` : ""}.`;
     try {
       while (!task.signal.aborted) {
         const result = await request<{
           next: number | null;
           error?: string;
-          skipped?: boolean;
-        }>(
-          `/media/${preview ? "preview-analysis" : "analysis"}/next?after=${after}`,
-          { method: "POST", signal: task.signal },
-        );
+        }>(`/media/analysis/next?after=${after}`, {
+          method: "POST",
+          signal: task.signal,
+        });
         if (result.next === null) break;
         after = result.next;
         if (result.error) {
           failed++;
           setError(result.error);
-        } else if (result.skipped) skipped++;
-        else finished++;
+        } else finished++;
         setStatus(summary());
       }
       if (!task.signal.aborted) setStatus(summary());
@@ -141,11 +136,7 @@ export function AnalysisBatch({ mode }: { mode: "preview" | "text" }) {
         size="small"
         onClick={() => (running ? controller.current?.abort() : void run())}
       >
-        {running
-          ? "Остановить обработку"
-          : preview
-            ? "Индексировать превью"
-            : "Распознать текст в копиях"}
+        {running ? "Остановить обработку" : "Распознать текст в копиях"}
       </Button>
       {status && (
         <span className="muted" role="status">
@@ -155,6 +146,69 @@ export function AnalysisBatch({ mode }: { mode: "preview" | "text" }) {
       {error && (
         <p className="error" role="alert">
           {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+type PreviewProgress = {
+  status: string;
+  indexed: number;
+  skipped: number;
+  failed: number;
+  error: string | null;
+};
+
+const queuePath = "/media/preview-analysis/queue";
+
+export function PreviewQueuePanel() {
+  const client = useQueryClient();
+  const progress = useQuery({
+    queryKey: ["preview-queue"],
+    queryFn: ({ signal }) =>
+      request<PreviewProgress | null>(queuePath, { signal }),
+    refetchInterval: 3000,
+  });
+  const state = progress.data;
+  const active =
+    !!state && ["queued", "running", "waiting"].includes(state.status);
+  const change = useMutation({
+    mutationFn: (pause: boolean) =>
+      request(pause ? `${queuePath}/pause` : queuePath, { method: "POST" }),
+    onSuccess: () =>
+      void client.invalidateQueries({ queryKey: ["preview-queue"] }),
+  });
+  useEffect(() => {
+    if (state?.status === "done")
+      void client.invalidateQueries({ queryKey: ["media"] });
+  }, [client, state?.status]);
+
+  return (
+    <div className="analysis-batch">
+      <Button
+        size="small"
+        disabled={change.isPending}
+        onClick={() => change.mutate(active)}
+      >
+        {active
+          ? "Приостановить превью"
+          : state?.status === "paused"
+            ? "Продолжить превью"
+            : "Индексировать превью"}
+      </Button>
+      {state && (
+        <span className="muted" role="status">
+          Превью ·{" "}
+          {state.status === "done" ? "Готово" : statusNames[state.status]} ·
+          Обработано: {state.indexed}
+          {state.skipped > 0 && ` · Пропущено: ${state.skipped}`}
+          {state.failed > 0 && ` · Ошибок: ${state.failed}`}
+        </span>
+      )}
+      {(change.isError || state?.error) && (
+        <p className="error" role="alert">
+          {change.isError ? errorText(change.error) : state?.error}
         </p>
       )}
     </div>

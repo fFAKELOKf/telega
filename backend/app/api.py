@@ -18,6 +18,10 @@ from .indexing import OPEN, IndexRequest, job_info
 api = APIRouter(prefix="/api")
 
 
+class QueueRequest(BaseModel):
+    include_previews: bool = False
+
+
 class Login(BaseModel):
     phone: SecretStr = Field(min_length=5, max_length=40)
     api_id: int | None = Field(None, gt=0, le=2**31 - 1)
@@ -54,11 +58,17 @@ async def health():
     return {"status": "ok"}
 
 
+async def restore_queues(request: Request, state: dict) -> None:
+    if state["account"]:
+        account_id = state["account"]["id"]
+        await request.app.state.indexer.restore(account_id)
+        await request.app.state.preview_queue.restore(account_id)
+
+
 @api.get("/auth/status")
 async def auth_status(request: Request):
     state = await request.app.state.telegram.status()
-    if state["account"]:
-        await request.app.state.indexer.restore(state["account"]["id"])
+    await restore_queues(request, state)
     return state
 
 
@@ -74,20 +84,20 @@ async def send_code(request: Request, payload: Login):
 @api.post("/auth/verify-code")
 async def verify_code(request: Request, payload: Code):
     state = await request.app.state.telegram.verify_code(payload.code.get_secret_value().strip())
-    if state["account"]:
-        await request.app.state.indexer.restore(state["account"]["id"])
+    await restore_queues(request, state)
     return state
 
 
 @api.post("/auth/verify-password")
 async def verify_password(request: Request, payload: Password):
     state = await request.app.state.telegram.verify_password(payload.password.get_secret_value())
-    await request.app.state.indexer.restore(state["account"]["id"])
+    await restore_queues(request, state)
     return state
 
 
 @api.post("/auth/logout")
 async def logout(request: Request):
+    await request.app.state.preview_queue.stop()
     await request.app.state.indexer.stop()
     await request.app.state.telegram.logout()
     return {"ok": True}
@@ -258,6 +268,23 @@ async def analyze_next_preview(request: Request, after: int = Query(0, ge=0)):
     return {"next": media_id, "skipped": not indexed}
 
 
+@api.get("/media/preview-analysis/queue")
+async def preview_queue_status(request: Request):
+    return await request.app.state.preview_queue.status(authorized(request).id)
+
+
+@api.post("/media/preview-analysis/queue")
+async def preview_queue_start(request: Request):
+    await request.app.state.preview_queue.start(authorized(request).id)
+    return {"ok": True}
+
+
+@api.post("/media/preview-analysis/queue/pause")
+async def preview_queue_pause(request: Request):
+    await request.app.state.preview_queue.pause(authorized(request).id)
+    return {"ok": True}
+
+
 @api.get("/media/{media_id}")
 async def media_detail(request: Request, media_id: int):
     return catalog.media_info(*(await media_record(request, media_id)))
@@ -306,6 +333,22 @@ async def original(request: Request, media_id: int):
 @api.post("/chats/{chat_id}/index")
 async def index_chat(request: Request, chat_id: int, payload: IndexRequest):
     return await request.app.state.indexer.start(authorized(request).id, chat_id, payload)
+
+
+@api.get("/indexing/queue")
+async def indexing_queue(request: Request):
+    return await request.app.state.indexer.queue_status(authorized(request).id)
+
+
+@api.post("/indexing/queue")
+async def enqueue_all_chats(request: Request, payload: QueueRequest | None = None):
+    account_id = authorized(request).id
+    await request.app.state.chats.refresh()
+    result = await request.app.state.indexer.start_all(account_id)
+    if payload and payload.include_previews:
+        await request.app.state.preview_queue.start(account_id)
+        result["previews_queued"] = True
+    return result
 
 
 @api.get("/indexing/{job_id}/status")

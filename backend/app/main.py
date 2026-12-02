@@ -16,6 +16,7 @@ from .db import Database, Setting
 from .files import DiskCache, MediaFiles
 from .indexing import Indexer
 from .local_analysis import Analyzer, PreviewIndexer
+from .preview_queue import PreviewQueue
 from .telegram import NETWORK, REVOKED, Telegram, explain
 
 COOKIE = "tmb_local"
@@ -53,11 +54,13 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         app.state.files = MediaFiles(app.state.cache, db, telegram)
         app.state.analyzer = Analyzer(db, app.state.files)
         app.state.previews = PreviewIndexer(db, app.state.files)
+        app.state.preview_queue = PreviewQueue(db, indexer, app.state.previews)
 
         async def restore():
             state = await telegram.status()
             if state["account"]:
                 await indexer.restore(state["account"]["id"])
+                await app.state.preview_queue.restore(state["account"]["id"])
 
         startup = asyncio.create_task(restore())
         try:
@@ -65,6 +68,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         finally:
             startup.cancel()
             await asyncio.gather(startup, return_exceptions=True)
+            await app.state.preview_queue.stop()
             await indexer.stop()
             await telegram.disconnect()
             await db.engine.dispose()
@@ -134,6 +138,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
 
     async def upstream_error(request: Request, error: Exception):
         if isinstance(error, REVOKED):
+            await app.state.preview_queue.stop()
             await app.state.indexer.stop()
             async with app.state.telegram.lock:
                 await app.state.telegram.invalidate()

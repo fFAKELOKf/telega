@@ -7,6 +7,7 @@ import {
   HardDrive,
   Pause,
   Play,
+  RefreshCw,
   Square,
   Trash2,
 } from "lucide-react";
@@ -31,6 +32,100 @@ export type IndexOptions = {
   since?: string;
   until?: string;
 };
+
+type QueueStatus = {
+  total: number;
+  complete: number;
+  statuses: Record<string, number>;
+  current: (Job & { title: string }) | null;
+};
+
+export function BulkIndexing() {
+  const client = useQueryClient();
+  const [includePreviews, setIncludePreviews] = useState(true);
+  const queue = useQuery({
+    queryKey: ["indexing-queue"],
+    queryFn: ({ signal }) =>
+      request<QueueStatus>("/indexing/queue", { signal }),
+    refetchInterval: 3500,
+  });
+  const start = useMutation({
+    mutationFn: () =>
+      request<{ queued: number; previews_queued?: boolean }>(
+        "/indexing/queue",
+        {
+          method: "POST",
+          body: { include_previews: includePreviews },
+        },
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["indexing-queue"] });
+      void client.invalidateQueries({ queryKey: ["chats"] });
+      void client.invalidateQueries({ queryKey: ["preview-queue"] });
+    },
+  });
+  const state = queue.data;
+  const current = state?.current;
+  const statuses = state?.statuses ?? {};
+
+  return (
+    <section className="progress-panel" aria-label="Общая индексация">
+      <div className="progress-top">
+        <div>
+          <Button
+            size="small"
+            disabled={start.isPending}
+            onClick={() => start.mutate()}
+          >
+            <RefreshCw size={15} />{" "}
+            {start.isPending ? "Добавляем чаты…" : "Индексировать все чаты"}
+          </Button>
+          <label className="index-preview-option">
+            <input
+              type="checkbox"
+              checked={includePreviews}
+              disabled={start.isPending}
+              onChange={(event) => setIncludePreviews(event.target.checked)}
+            />
+            Включить превью
+          </label>
+        </div>
+        {state && (
+          <p className="muted" role="status">
+            Полностью: {state.complete} из {state.total}
+            {statuses.queued > 0 && ` · В очереди: ${statuses.queued}`}
+            {statuses.paused > 0 && ` · На паузе: ${statuses.paused}`}
+            {statuses.error > 0 && ` · Ошибок: ${statuses.error}`}
+          </p>
+        )}
+      </div>
+      {current && (
+        <p className="muted">
+          {current.title} · {statusNames[current.status]} ·{" "}
+          {formatNumber(current.processed_messages)} сообщений
+          {current.total_messages !== null &&
+            ` из ${formatNumber(current.total_messages)}`}
+        </p>
+      )}
+      {current?.error_message && (
+        <p className="muted">{current.error_message}</p>
+      )}
+      {start.isError && (
+        <p className="error" role="alert">
+          {errorText(start.error)}
+        </p>
+      )}
+      {start.isSuccess && (
+        <p className="muted" role="status">
+          {start.data.queued
+            ? `Добавлено в очередь: ${start.data.queued}.`
+            : "Новых чатов для очереди нет."}
+          {start.data.previews_queued && " Превью поставлены в очередь."}
+        </p>
+      )}
+    </section>
+  );
+}
 
 export function useIndexJob(chat: Chat | undefined) {
   const client = useQueryClient();

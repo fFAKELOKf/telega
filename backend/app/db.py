@@ -137,6 +137,22 @@ class PreviewAnalysis(Base):
     fingerprint: Mapped[str | None] = mapped_column(Text)
 
 
+class PreviewQueueState(Base):
+    __tablename__ = "preview_queue"
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    status: Mapped[str]
+    cursor: Mapped[int] = mapped_column(default=0)
+    pending_media_id: Mapped[int | None]
+    indexed: Mapped[int] = mapped_column(default=0)
+    skipped: Mapped[int] = mapped_column(default=0)
+    failed: Mapped[int] = mapped_column(default=0)
+    retry_at: Mapped[str | None]
+    error: Mapped[str | None] = mapped_column(Text)
+
+
 class Job(Base):
     __tablename__ = "indexing_jobs"
 

@@ -1313,3 +1313,19 @@ label:has(> select) {
 .back-to-duplicates {
   align-self: flex-start;
 }
+
+.analysis-toolbar,
+.analysis-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.analysis-batch .error {
+  margin: 0;
+}
+.local-analysis .caption p {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}

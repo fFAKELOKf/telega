@@ -208,6 +208,56 @@ async def media_record(request: Request, media_id: int) -> tuple[Media, Chat]:
         return await owned_media(session, account.id, media_id)
 
 
+@api.get("/media/{media_id}/analysis")
+async def analysis_status(request: Request, media_id: int):
+    return await request.app.state.analyzer.status(*(await media_record(request, media_id)))
+
+
+@api.post("/media/{media_id}/analysis")
+async def analyze_media(request: Request, media_id: int):
+    return await request.app.state.analyzer.process(authorized(request).id, media_id)
+
+
+@api.post("/media/analysis/next")
+async def analyze_next(request: Request, after: int = Query(0, ge=0)):
+    account_id = authorized(request).id
+    analyzer = request.app.state.analyzer
+    media_id = await analyzer.next_id(account_id, after)
+    if media_id is None:
+        return {"next": None}
+    try:
+        await analyzer.process(account_id, media_id)
+    except HTTPException as error:
+        if error.status_code not in {403, 404, 409, 422}:
+            raise
+        return {"next": media_id, "error": error.detail}
+    return {"next": media_id, "error": None}
+
+
+@api.post("/media/{media_id}/preview-analysis")
+async def analyze_preview(request: Request, media_id: int):
+    indexed = await request.app.state.previews.process(authorized(request).id, media_id)
+    if not indexed:
+        raise HTTPException(422, "Отдельное превью недоступно или слишком простое для сравнения.")
+    return {"indexed": True}
+
+
+@api.post("/media/preview-analysis/next")
+async def analyze_next_preview(request: Request, after: int = Query(0, ge=0)):
+    account_id = authorized(request).id
+    previews = request.app.state.previews
+    media_id = await previews.next_id(account_id, after)
+    if media_id is None:
+        return {"next": None}
+    try:
+        indexed = await previews.process(account_id, media_id)
+    except HTTPException as error:
+        if error.status_code not in {403, 404, 409, 422}:
+            raise
+        return {"next": media_id, "error": error.detail}
+    return {"next": media_id, "skipped": not indexed}
+
+
 @api.get("/media/{media_id}")
 async def media_detail(request: Request, media_id: int):
     return catalog.media_info(*(await media_record(request, media_id)))

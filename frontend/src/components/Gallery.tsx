@@ -19,6 +19,7 @@ import {
   mediaTypes,
 } from "../format";
 import type { Media } from "../types";
+import { FindSimilar, LocalAnalysis } from "./LocalAnalysis";
 import { Button } from "./ui";
 
 export type View = "grid" | "list" | "table";
@@ -119,6 +120,7 @@ function Card({
           >
             {showChat ? item.chat_title : item.sender_name}
             {item.duplicate_count && ` · Копий: ${item.duplicate_count}`}
+            {item.similarity != null && ` · Сходство: ${item.similarity}%`}
           </p>
         )}
         <div className="card-actions">
@@ -260,6 +262,8 @@ export function Gallery({
                                   mediaTypes[item.media_type]}
                               {item.duplicate_count &&
                                 ` · Копий: ${item.duplicate_count}`}
+                              {item.similarity != null &&
+                                ` · Сходство: ${item.similarity}%`}
                             </small>
                           )}
                         </span>
@@ -292,6 +296,7 @@ export function MediaDetails({
   duplicateCount,
   showDuplicates,
   openChat,
+  similar,
   initiallyPlaying,
   close,
   saved,
@@ -301,6 +306,7 @@ export function MediaDetails({
   duplicateCount?: number;
   showDuplicates?: () => void;
   openChat?: () => void;
+  similar: () => void;
   initiallyPlaying: boolean;
   close: () => void;
   saved: boolean;
@@ -488,6 +494,17 @@ export function MediaDetails({
             </Button>
           )}
         </div>
+        {!item.protected &&
+          item.thumbnail_available &&
+          ["photo", "video", "round_video", "animation"].includes(
+            item.media_type,
+          ) && <FindSimilar key={item.id} item={item} onReady={similar} />}
+        {item.local &&
+          !item.protected &&
+          (["photo", "pdf"].includes(item.media_type) ||
+            item.mime_type === "image/gif") && (
+            <LocalAnalysis key={item.id} item={item} />
+          )}
       </div>
     </aside>
   );

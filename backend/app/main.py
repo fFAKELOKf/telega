@@ -15,6 +15,7 @@ from .config import Config
 from .db import Database, Setting
 from .files import DiskCache, MediaFiles
 from .indexing import Indexer
+from .local_analysis import Analyzer, PreviewIndexer
 from .telegram import NETWORK, REVOKED, Telegram, explain
 
 COOKIE = "tmb_local"
@@ -50,6 +51,8 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         app.state.indexer = indexer
         app.state.chats = Chats(db, telegram)
         app.state.files = MediaFiles(app.state.cache, db, telegram)
+        app.state.analyzer = Analyzer(db, app.state.files)
+        app.state.previews = PreviewIndexer(db, app.state.files)
 
         async def restore():
             state = await telegram.status()

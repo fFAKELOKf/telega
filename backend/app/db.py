@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    Text,
     UniqueConstraint,
     event,
     text,
@@ -16,6 +17,8 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import JSON
+
+from .visual import visual_distance
 
 BACKEND = Path(__file__).resolve().parents[1]
 
@@ -112,6 +115,28 @@ class Media(Base):
     is_deleted: Mapped[bool] = mapped_column(default=False)
 
 
+class LocalAnalysis(Base):
+    __tablename__ = "local_analysis"
+
+    media_id: Mapped[int] = mapped_column(
+        ForeignKey("media.id", ondelete="CASCADE"), primary_key=True
+    )
+    file_key: Mapped[str]
+    kind: Mapped[str]
+    recognized_text: Mapped[str | None] = mapped_column(Text)
+
+
+class PreviewAnalysis(Base):
+    __tablename__ = "preview_analysis"
+
+    media_id: Mapped[int] = mapped_column(
+        ForeignKey("media.id", ondelete="CASCADE"), primary_key=True
+    )
+    file_id: Mapped[int] = mapped_column(BigInteger)
+    kind: Mapped[str]
+    fingerprint: Mapped[str | None] = mapped_column(Text)
+
+
 class Job(Base):
     __tablename__ = "indexing_jobs"
 
@@ -165,6 +190,7 @@ class Database:
             connection.create_function(
                 "unicode_fold", 1, lambda value: value.casefold() if value else value
             )
+            connection.create_function("visual_distance", 2, visual_distance, deterministic=True)
             cursor = connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA busy_timeout=5000")

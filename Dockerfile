@@ -9,6 +9,15 @@ RUN npm run build
 
 FROM python:3.12-slim-bookworm
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /bin/uv
+RUN --mount=type=secret,id=proxy_ca,mode=0444 \
+    set -eu; \
+    if [ -s /run/secrets/proxy_ca ]; then \
+        sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources; \
+        printf 'Acquire::https::CaInfo "/run/secrets/proxy_ca";\n' > /etc/apt/apt.conf.d/99proxy-ca; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ffmpeg poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus; \
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/99proxy-ca
 WORKDIR /app/backend
 COPY backend/pyproject.toml backend/uv.lock ./
 RUN --mount=type=secret,id=proxy_ca \

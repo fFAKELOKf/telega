@@ -15,7 +15,7 @@ from telethon import errors, types
 
 from app.config import Config
 from app.db import Account, Chat, Media
-from app.files import BLOCK, DiskCache, read_range
+from app.files import BLOCK, DiskCache, read_range, select_thumbnail
 from app.indexing import PAGE
 from app.main import create_app
 from app.metadata import iso_date, metadata
@@ -617,3 +617,125 @@ async def test_library_search_and_duplicate_visibility(indexed):
     assert (await client.get(f"/api/media?duplicate_of={photo_id}")).json()["total"] == 0
     assert (await client.get(f"/api/media?duplicate_of={external_id}")).status_code == 404
     assert not app.state.telegram.client.offsets
+
+
+async def test_local_ocr_search_and_attachment_scope(indexed, monkeypatch):
+    client, app, chat_id = indexed
+    db = app.state.db
+    account_id = app.state.telegram.account.id
+    dates = iso_date(DATE)
+    root = app.state.cache.root / "downloads"
+    async with db.sessions.begin() as session:
+
+        def picture(message_id, protected=False):
+            return Media(
+                account_id=account_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                media_type="photo",
+                telegram_document_id=message_id + 10_000,
+                file_name=f"photo-{message_id}.png",
+                message_date=dates,
+                protected=protected,
+            )
+
+        first, second, unrelated, no_copy, protected = (
+            picture(200),
+            picture(201),
+            picture(202),
+            picture(203),
+            picture(204, True),
+        )
+        session.add_all([first, second, unrelated, no_copy, protected])
+        await session.flush()
+        ids = [item.id for item in (first, second, unrelated, no_copy, protected)]
+        for item in (first, second, unrelated, protected):
+            key = app.state.files.cache_key(item)
+            item.local_file_path = key
+            (root / key).write_bytes(b"local fixture")
+
+    async def inspect(path, kind):
+        return "Номер счета ZK42"
+
+    monkeypatch.setattr(app.state.analyzer, "inspect", inspect)
+    assert (await client.post(f"/api/media/{ids[3]}/analysis")).status_code == 409
+    assert (await client.post(f"/api/media/{ids[4]}/analysis")).status_code == 403
+    for expected in ids[:3]:
+        response = await client.post("/api/media/analysis/next")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"next": expected, "error": None}
+    assert (await client.post("/api/media/analysis/next")).json() == {"next": None}
+
+    analysis = (await client.get(f"/api/media/{ids[0]}/analysis")).json()
+    assert analysis["processed"] and "ZK42" in analysis["recognized_text"]
+    found = await client.get("/api/media", params={"q": "СЧЕТА zk42", "recognized_only": True})
+    assert found.status_code == 200, found.text
+    assert found.json()["total"] == 3
+    assert (await client.get(f"/api/chats/{chat_id}/media?q=zk42")).json()["total"] == 3
+    async with db.sessions.begin() as session:
+        changed = await session.get(Media, ids[1])
+        changed.local_file_path = None
+    assert (await client.get("/api/media?q=zk42")).json()["total"] == 2
+    assert not app.state.telegram.client.offsets
+
+
+async def test_preview_similarity_without_originals(indexed, monkeypatch):
+    client, app, chat_id = indexed
+    db = app.state.db
+    fake = app.state.telegram.client
+    media = {
+        item["message_id"]: item
+        for item in (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    }
+    media_id = media[7]["id"]
+    assert not media[7]["local"]
+    async with db.sessions() as session:
+        row = await session.get(Media, media_id)
+        await app.state.cache.put(
+            "thumbnails", f"thumb-{app.state.files.cache_key(row)}.img", JPEG + bytes([7])
+        )
+
+    requested = []
+
+    async def download_media(message, *, file, thumb):
+        assert thumb is not None and file is bytes
+        requested.append(message.id)
+        return JPEG + bytes([message.id])
+
+    async def sample(path):
+        return ["f" * 32 if path.read_bytes()[-1] == 5 else "0" * 32]
+
+    monkeypatch.setattr(fake, "download_media", download_media)
+    monkeypatch.setattr("app.local_analysis.sample", sample)
+    assert (await client.post(f"/api/media/{media[8]['id']}/preview-analysis")).status_code == 403
+    assert (await client.post(f"/api/media/{media_id}/preview-analysis")).json() == {
+        "indexed": True
+    }
+    assert not requested and not fake.reads
+    for _ in range(2):
+        response = await client.post("/api/media/preview-analysis/next")
+        assert response.status_code == 200 and not response.json()["skipped"], response.text
+    assert (await client.post("/api/media/preview-analysis/next")).json() == {"next": None}
+    assert set(requested) == {5, 6}
+    response = await client.get(f"/api/media?similar_to={media_id}")
+    assert response.status_code == 200, response.text
+    assert [(value["id"], value["similarity"]) for value in response.json()["items"]] == [
+        (media[6]["id"], 100)
+    ]
+    async with db.sessions.begin() as session:
+        changed = await session.get(Media, media[6]["id"])
+        changed.telegram_document_id += 10_000
+    assert (await client.get(f"/api/media?similar_to={media_id}")).json()["total"] == 0
+    assert not fake.offsets
+    assert not list((app.state.cache.root / "downloads").iterdir())
+
+
+def test_photo_thumbnail_never_uses_largest_size():
+    preview = types.PhotoSize("m", 320, 180, 300)
+    largest = types.PhotoSize("x", 1280, 720, 1000)
+    equivalent = types.PhotoSizeProgressive("y", 720, 1280, [700, 1200])
+    oversized = types.PhotoSizeProgressive("l", 640, 480, [800, 2 * 1024 * 1024])
+    photo = SimpleNamespace(sizes=[largest, preview, equivalent, oversized])
+    assert select_thumbnail(SimpleNamespace(document=None, photo=photo)) is preview
+    photo.sizes = [largest, equivalent]
+    assert select_thumbnail(SimpleNamespace(document=None, photo=photo)) is None

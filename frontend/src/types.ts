@@ -48,6 +48,7 @@ export type Media = {
   chat_title: string;
   telegram_chat_id: number;
   duplicate_count?: number;
+  similarity?: number;
   chat_id: number;
   message_id: number;
   sender_id: number | null;
@@ -72,6 +73,7 @@ export type Media = {
 };
 
 export type Filters = {
+  recognized_only?: boolean;
   q?: string;
   media_type?: string;
   extension?: string;

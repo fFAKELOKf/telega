@@ -17,8 +17,9 @@ from sqlalchemy import case, func, literal_column, or_, select, table
 from starlette.background import BackgroundTask
 
 from .chats import message_link
-from .db import Chat, Database, Media, fields
+from .db import Chat, Database, LocalAnalysis, Media, PreviewAnalysis, fields
 from .metadata import iso_date
+from .visual import HASH_BITS, SIMILAR_LIMIT
 
 MediaType = Literal[
     "video",
@@ -49,6 +50,7 @@ VIDEO = ("video", "round_video")
 
 
 class Filters(BaseModel):
+    recognized_only: bool = False
     q: str = Field("", max_length=250)
     media_type: MediaType | None = None
     extension: str | None = Field(None, max_length=40)
@@ -98,6 +100,7 @@ class PageFilters(Filters):
 class LibraryFilters(PageFilters):
     duplicates: bool = False
     duplicate_of: int | None = Field(None, ge=1)
+    similar_to: int | None = Field(None, ge=1)
 
 
 class ExportFilters(Filters):
@@ -185,31 +188,41 @@ def predicate(account_id: int, chat_id: int | None, filters: Filters, fts: bool)
             Media.local_file_path.is_not(None) if filters.local else Media.local_file_path.is_(None)
         )
     q = filters.q.strip()
+    recognized = select(LocalAnalysis.media_id).where(
+        LocalAnalysis.media_id == Media.id,
+        LocalAnalysis.file_key == Media.local_file_path,
+        LocalAnalysis.recognized_text != "",
+        Media.protected.is_(False),
+        Media.chat_id.in_(select(Chat.id).where(Chat.protected.is_(False))),
+    )
     if q:
+        recognized = recognized.where(
+            fold(LocalAnalysis.recognized_text).contains(q.casefold(), autoescape=True)
+        )
+    if filters.recognized_only:
+        parts.append(recognized.exists())
+    elif q:
         tokens = re.findall(r"[^\W_]+", q, re.UNICODE)
         if fts and tokens:
             match = " ".join(f'"{token}"*' for token in tokens)
-            parts.append(
-                Media.id.in_(
-                    select(literal_column("rowid"))
-                    .select_from(literal_fts)
-                    .where(literal_column("media_fts").match(match))
-                )
+            indexed = Media.id.in_(
+                select(literal_column("rowid"))
+                .select_from(literal_fts)
+                .where(literal_column("media_fts").match(match))
             )
         else:
-            parts.append(
-                or_(
-                    *(
-                        fold(col).contains(q.casefold(), autoescape=True)
-                        for col in (
-                            Media.file_name,
-                            Media.caption,
-                            Media.message_text,
-                            Media.sender_name,
-                        )
+            indexed = or_(
+                *(
+                    fold(col).contains(q.casefold(), autoescape=True)
+                    for col in (
+                        Media.file_name,
+                        Media.caption,
+                        Media.message_text,
+                        Media.sender_name,
                     )
                 )
             )
+        parts.append(or_(indexed, recognized.exists()))
     return parts
 
 
@@ -266,8 +279,48 @@ async def page_media(
     criteria = predicate(account_id, chat.id if chat else None, filters, db.fts)
     query = select(Media, Chat).join(Chat, Chat.id == Media.chat_id)
     async with db.sessions() as session:
-        duplicate_mode = isinstance(filters, LibraryFilters) and (
-            filters.duplicates or filters.duplicate_of is not None
+        similarity = isinstance(filters, LibraryFilters) and filters.similar_to is not None
+        ordering = order_by(filters)
+        if similarity:
+            visible = (
+                select(PreviewAnalysis.media_id, PreviewAnalysis.kind, PreviewAnalysis.fingerprint)
+                .join(Media, PreviewAnalysis.media_id == Media.id)
+                .join(Chat, Media.chat_id == Chat.id)
+                .where(
+                    Media.account_id == account_id,
+                    Chat.account_id == account_id,
+                    Chat.available.is_(True),
+                    Media.is_deleted.is_(False),
+                    Media.protected.is_(False),
+                    Chat.protected.is_(False),
+                    PreviewAnalysis.file_id == Media.telegram_document_id,
+                    Media.thumbnail_available.is_(True),
+                    PreviewAnalysis.fingerprint.is_not(None),
+                )
+            )
+            seed = (
+                await session.execute(visible.where(Media.id == filters.similar_to))
+            ).one_or_none()
+            if seed is None:
+                raise HTTPException(404, "Сначала проиндексируйте превью этого файла.")
+            distance = func.visual_distance(PreviewAnalysis.fingerprint, seed.fingerprint)
+            ranked = (
+                visible.with_only_columns(
+                    Media.id.label("media_id"),
+                    distance.label("distance"),
+                    maintain_column_froms=True,
+                )
+                .where(PreviewAnalysis.kind == seed.kind, Media.id != seed.media_id)
+                .cte("similar")
+                .prefix_with("MATERIALIZED")
+            )
+            query = query.join(ranked, Media.id == ranked.c.media_id).add_columns(ranked.c.distance)
+            criteria.append(ranked.c.distance <= SIMILAR_LIMIT)
+            ordering = (ranked.c.distance, *ordering)
+        duplicate_mode = (
+            not similarity
+            and isinstance(filters, LibraryFilters)
+            and (filters.duplicates or filters.duplicate_of is not None)
         )
         if duplicate_mode:
             visible = predicate(account_id, None, Filters(), db.fts)
@@ -302,12 +355,14 @@ async def page_media(
         )
         results = (
             await session.execute(
-                query.order_by(*order_by(filters)).offset(filters.offset).limit(filters.limit + 1)
+                query.order_by(*ordering).offset(filters.offset).limit(filters.limit + 1)
             )
         ).all()
     items = []
     for row in results[: filters.limit]:
         values = media_info(row[0], row[1])
+        if similarity:
+            values["similarity"] = round(100 * (1 - row[2] / HASH_BITS))
         if duplicate_mode:
             values["duplicate_count"] = row[2]
         items.append(values)

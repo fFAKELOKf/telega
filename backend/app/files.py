@@ -194,6 +194,48 @@ async def owned_media(session, account_id: int, media_id: int) -> tuple[Media, C
     return result.Media, result.Chat
 
 
+MAX_THUMB_BYTES = 1024 * 1024
+
+
+def select_thumbnail(message):
+    sizes = message.document.thumbs if message.document else message.photo.sizes
+    visual = sorted(
+        (
+            size
+            for size in sizes or []
+            if isinstance(
+                size,
+                (
+                    types.PhotoSize,
+                    types.PhotoSizeProgressive,
+                    types.PhotoCachedSize,
+                ),
+            )
+        ),
+        key=lambda size: size.w * size.h,
+    )
+    if message.photo and visual:
+        largest = visual[-1].w * visual[-1].h
+        # Telegram returns the full photo when the largest size is requested.
+        visual = [size for size in visual if size.w * size.h < largest]
+
+    def byte_count(size):
+        if isinstance(size, types.PhotoSizeProgressive):
+            return max(size.sizes, default=MAX_THUMB_BYTES + 1)
+        if isinstance(size, types.PhotoSize):
+            return size.size
+        return len(size.bytes)
+
+    visual = [size for size in visual if 0 < byte_count(size) <= MAX_THUMB_BYTES]
+    smaller = [size for size in visual if max(size.w, size.h) <= 640]
+    stripped = [
+        size
+        for size in sizes or []
+        if isinstance(size, types.PhotoStrippedSize) and len(size.bytes) <= MAX_THUMB_BYTES
+    ]
+    return (smaller or visual[:1] or stripped or [None])[-1]
+
+
 class MediaFiles:
     def __init__(self, cache: DiskCache, db: Database, telegram: Telegram):
         self.cache = cache
@@ -253,52 +295,39 @@ class MediaFiles:
         return Response(data, media_type=mime)
 
     async def thumbnail(self, item: Media, chat: Chat) -> Response:
+        return self.image_response(await self.thumbnail_bytes(item, chat))
+
+    async def thumbnail_bytes(
+        self, item: Media, chat: Chat, *, prefer_cache: bool = False
+    ) -> bytes:
+        if item.protected or chat.protected:
+            raise HTTPException(403, "В Telegram включена защита контента.")
         if not item.thumbnail_available:
             raise HTTPException(404, "Миниатюра недоступна.")
-        client, message = await self.live(item, chat)
+        self.check_account(item.account_id)
         key = f"thumb-{self.cache_key(item)}.img"
         async with self.key_locks[item.id % len(self.key_locks)]:
-            data = await self.cache.get("thumbnails", key)
-            if data is None:
-                for attempt in range(2):
-                    sizes = message.document.thumbs if message.document else message.photo.sizes
-                    visual = sorted(
-                        (
-                            size
-                            for size in (sizes or [])
-                            if isinstance(
-                                size,
-                                (
-                                    types.PhotoSize,
-                                    types.PhotoSizeProgressive,
-                                    types.PhotoCachedSize,
-                                ),
-                            )
-                        ),
-                        key=lambda size: size.w * size.h,
-                    )
-                    if message.photo and visual:
-                        visual.pop()
-                    smaller = [size for size in visual if max(size.w, size.h) <= 640]
-                    thumb = (
-                        smaller
-                        or visual[:1]
-                        or [s for s in (sizes or []) if isinstance(s, types.PhotoStrippedSize)]
-                        or [None]
-                    )[-1]
-                    if thumb is None or getattr(thumb, "size", 0) > 1024 * 1024:
-                        raise HTTPException(404, "Миниатюра недоступна.")
-                    try:
-                        async with self.transfers:
-                            data = await client.download_media(message, file=bytes, thumb=thumb)
-                        break
-                    except FILE_REFERENCE_ERRORS:
-                        if attempt:
-                            raise
-                        client, message = await self.live(item, chat)
-                if data and len(data) <= 1024 * 1024 and image_type(data):
-                    await self.cache.put("thumbnails", key, data)
-        return self.image_response(data)
+            if prefer_cache and (cached := await self.cache.get("thumbnails", key)):
+                return cached
+            client, message = await self.live(item, chat)
+            if cached := await self.cache.get("thumbnails", key):
+                return cached
+            for attempt in range(2):
+                thumb = select_thumbnail(message)
+                if thumb is None:
+                    raise HTTPException(404, "Отдельная миниатюра недоступна.")
+                try:
+                    async with self.transfers:
+                        data = await client.download_media(message, file=bytes, thumb=thumb)
+                    break
+                except FILE_REFERENCE_ERRORS:
+                    if attempt:
+                        raise
+                    client, message = await self.live(item, chat)
+            if not data or len(data) > MAX_THUMB_BYTES or not image_type(data):
+                raise HTTPException(404, "Изображение предварительного просмотра недоступно.")
+            await self.cache.put("thumbnails", key, data)
+            return data
 
     async def block(
         self, client, message, item: Media, chat: Chat, offset: int

@@ -35,6 +35,7 @@ import { useDeferredValue, useEffect, useRef, useState } from "react";
 import { errorText, params, request } from "./api";
 import { FilterDialog } from "./components/Filters";
 import { Gallery, MediaDetails, type View } from "./components/Gallery";
+import { AnalysisBatch } from "./components/LocalAnalysis";
 import { Login } from "./components/Login";
 import {
   activeJobs,
@@ -356,6 +357,7 @@ function Workspace({
   const [page, setPage] = useState(0);
   const [duplicates, setDuplicates] = useState(false);
   const [duplicateOf, setDuplicateOf] = useState<number | null>(null);
+  const [similarTo, setSimilarTo] = useState<number | null>(null);
   const allChats = selected === null;
   const [view, setView] = useState<View>("grid");
   const [filters, setFilters] = useState<Filters>({});
@@ -386,7 +388,15 @@ function Workspace({
   const busy = !!job && openJobs.has(job.status);
 
   const media = useQuery({
-    queryKey: ["media", selected, deferred, page, duplicates, duplicateOf],
+    queryKey: [
+      "media",
+      selected,
+      deferred,
+      page,
+      duplicates,
+      duplicateOf,
+      similarTo,
+    ],
     queryFn: ({ signal }) => {
       const path = allChats ? "/media" : `/chats/${selected}/media`;
       return request<MediaPage>(
@@ -396,6 +406,7 @@ function Workspace({
           limit: pageSize,
           duplicates: allChats && duplicates ? true : undefined,
           duplicate_of: allChats ? duplicateOf : undefined,
+          similar_to: allChats ? similarTo : undefined,
         })}`,
         { signal },
       );
@@ -498,10 +509,11 @@ function Workspace({
   });
 
   function openChat(id: number | null) {
-    if (selected === id) return;
+    if (selected === id && !(id === null && (similarTo || duplicates))) return;
     setSelected(id);
     setDuplicates(false);
     setDuplicateOf(null);
+    setSimilarTo(null);
     setItem(null);
     setPage(0);
     setFilters({});
@@ -524,7 +536,7 @@ function Workspace({
 
   const activeFilters = Object.entries(filters).filter(
     ([key, value]) =>
-      !["q", "sort", "order"].includes(key) &&
+      !["q", "sort", "order", "recognized_only"].includes(key) &&
       value !== "" &&
       value !== null &&
       value !== undefined,
@@ -624,12 +636,18 @@ function Workspace({
                 <div className="chat-heading">
                   <div>
                     <h2 className="library-title">
-                      {duplicateOf ? "Копии файла" : "Все чаты"}
+                      {similarTo
+                        ? "Похожие файлы"
+                        : duplicateOf
+                          ? "Копии файла"
+                          : "Все чаты"}
                     </h2>
                     <p className="muted">
-                      {duplicates
-                        ? "Совпадения по идентификатору вложения Telegram."
-                        : "Поиск по проиндексированным сообщениям, включая архив."}
+                      {similarTo
+                        ? "Сравнение проиндексированных миниатюр Telegram."
+                        : duplicates
+                          ? "Совпадения по идентификатору вложения Telegram."
+                          : "Поиск по проиндексированным сообщениям, включая архив."}
                     </p>
                   </div>
                   <Button
@@ -637,6 +655,7 @@ function Workspace({
                     className={duplicates ? "filter-active" : ""}
                     onClick={() => {
                       setDuplicates(!duplicates);
+                      setSimilarTo(null);
                       setDuplicateOf(null);
                       setPage(0);
                       setItem(null);
@@ -645,6 +664,20 @@ function Workspace({
                     Дубликаты
                   </Button>
                 </div>
+              )}
+              {similarTo && (
+                <Button
+                  className="back-to-duplicates"
+                  size="small"
+                  variant="ghost"
+                  onClick={() => {
+                    setSimilarTo(null);
+                    setItem(null);
+                    setPage(0);
+                  }}
+                >
+                  <ChevronLeft size={16} /> Все чаты
+                </Button>
               )}
               {duplicateOf && (
                 <Button
@@ -734,7 +767,11 @@ function Workspace({
                   <Search size={18} />
                   <input
                     aria-label="Поиск медиа"
-                    placeholder="Имя файла, подпись, отправитель"
+                    placeholder={
+                      filters.recognized_only
+                        ? "Текст на изображении или в PDF"
+                        : "Имя файла, подпись, текст в файле"
+                    }
                     maxLength={250}
                     value={filters.q ?? ""}
                     onChange={(e) => apply({ ...filters, q: e.target.value })}
@@ -765,6 +802,25 @@ function Workspace({
                     <RotateCcw size={16} />
                   </Button>
                 )}
+              </div>
+              <div className="analysis-toolbar">
+                <Button
+                  size="small"
+                  aria-pressed={!!filters.recognized_only}
+                  variant={filters.recognized_only ? "quiet" : "outline"}
+                  onClick={() =>
+                    apply({
+                      ...filters,
+                      recognized_only: filters.recognized_only
+                        ? undefined
+                        : true,
+                    })
+                  }
+                >
+                  Текст в файлах
+                </Button>
+                {allChats && <AnalysisBatch mode="preview" />}
+                {allChats && !similarTo && <AnalysisBatch mode="text" />}
               </div>
               <div className="gallery-toolbar">
                 <div className="type-tabs">
@@ -855,7 +911,7 @@ function Workspace({
                 />
               ) : loaded && data.items.length > 0 ? (
                 <Gallery
-                  key={`${selected}-${view}-${page}-${duplicates}-${duplicateOf}`}
+                  key={`${selected}-${view}-${page}-${duplicates}-${duplicateOf}-${similarTo}`}
                   items={data.items}
                   view={view}
                   selected={item?.id ?? null}
@@ -869,14 +925,18 @@ function Workspace({
                   title={
                     media.isPending || media.isPlaceholderData
                       ? "Загружаем медиа…"
-                      : duplicates
-                        ? "Дубликаты не найдены"
-                        : "Медиа не найдены"
+                      : similarTo
+                        ? "Похожие файлы не найдены"
+                        : duplicates
+                          ? "Дубликаты не найдены"
+                          : "Медиа не найдены"
                   }
                   text={
                     working
                       ? "Результаты появятся по мере индексации."
-                      : "Измените фильтры или проиндексируйте историю чата."
+                      : similarTo
+                        ? "Нажмите «Индексировать превью», чтобы добавить миниатюры других файлов."
+                        : "Измените фильтры или проиндексируйте историю чата."
                   }
                 />
               )}
@@ -925,6 +985,14 @@ function Workspace({
               openChat={
                 allChats ? () => openChat(details.data.chat_id) : undefined
               }
+              similar={() => {
+                setSelected(null);
+                setDuplicates(false);
+                setDuplicateOf(null);
+                setSimilarTo(item.id);
+                setItem(null);
+                apply({});
+              }}
               initiallyPlaying={item.play}
               close={() => setItem(null)}
               saved={copy.isPending && copy.variables === item.id}

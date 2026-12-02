@@ -162,14 +162,18 @@ type PreviewProgress = {
 
 const queuePath = "/media/preview-analysis/queue";
 
-export function PreviewQueuePanel() {
-  const client = useQueryClient();
-  const progress = useQuery({
+export function usePreviewProgress() {
+  return useQuery({
     queryKey: ["preview-queue"],
     queryFn: ({ signal }) =>
       request<PreviewProgress | null>(queuePath, { signal }),
     refetchInterval: 3000,
   });
+}
+
+export function PreviewQueuePanel() {
+  const client = useQueryClient();
+  const progress = usePreviewProgress();
   const state = progress.data;
   const active =
     !!state && ["queued", "running", "waiting"].includes(state.status);
@@ -185,7 +189,7 @@ export function PreviewQueuePanel() {
   }, [client, state?.status]);
 
   return (
-    <div className="analysis-batch">
+    <div className="analysis-batch" data-indexing-active={active}>
       <Button
         size="small"
         disabled={change.isPending}

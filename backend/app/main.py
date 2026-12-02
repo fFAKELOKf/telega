@@ -60,6 +60,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         app.state.analyzer = Analyzer(db, app.state.files)
         app.state.previews = PreviewIndexer(db, app.state.files)
         app.state.preview_queue = PreviewQueue(db, indexer, app.state.previews)
+        app.state.queue_actions = asyncio.Lock()
 
         async def restore():
             state = await telegram.status()

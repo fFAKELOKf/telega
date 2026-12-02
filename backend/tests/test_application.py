@@ -877,3 +877,67 @@ async def test_bulk_queue_indexes_previews_after_chats_and_resumes(tmp_path, mon
         assert restored.thumbnails == 2
         assert not restored.offsets
         assert not list((app.state.cache.root / "downloads").iterdir())
+
+
+async def test_global_indexing_controls_persist_pause_and_stop(tmp_path):
+    config = Config(data_dir=tmp_path)
+    fake = FakeTelegram()
+    from app.db import Job
+
+    fake.history[CHANNEL_ID] = [
+        message(PAGE + 4),
+        *(empty_message(i) for i in range(PAGE + 3, 0, -1)),
+    ]
+    fake.stop_at = 4
+    fake.release = asyncio.Event()
+    async with running(config, fake) as (client, app):
+        await login(client)
+        await client.post("/api/indexing/queue", json={"include_previews": True})
+        await asyncio.wait_for(fake.started.wait(), 3)
+        current = (await client.get("/api/indexing/queue")).json()["current"]
+        assert current["processed_messages"] == PAGE
+        async with app.state.db.sessions.begin() as session:
+            other = Account(telegram_user_id=582)
+            session.add(other)
+            await session.flush()
+            hidden = Chat(
+                account_id=other.id, telegram_chat_id=707, title="Другой аккаунт", chat_type="group"
+            )
+            session.add(hidden)
+            await session.flush()
+            foreign = Job(chat_id=hidden.id, status="queued", mode="full", options={"mode": "full"})
+            session.add(foreign)
+            await session.flush()
+            foreign_job_id = foreign.id
+        pause = await client.post("/api/indexing/queue/pause")
+        assert pause.json() == {"chats": 4, "previews": True}
+        assert not app.state.indexer.tasks and not app.state.preview_queue.tasks
+        assert (await client.get("/api/indexing/queue")).json()["statuses"] == {"paused": 4}
+        assert (await client.get("/api/media/preview-analysis/queue")).json()["status"] == "paused"
+        assert (await client.get("/api/media")).json()["total"] == 1
+
+    restored = FakeTelegram()
+    restored.history[CHANNEL_ID] = fake.history[CHANNEL_ID]
+    restored.stop_at = 4
+    restored.release = asyncio.Event()
+    async with running(config, restored) as (client, app):
+        assert (await client.get("/api/auth/status")).json()["state"] == "authorized"
+        assert (await client.get("/api/indexing/queue")).json()["statuses"] == {"paused": 4}
+        assert not app.state.indexer.tasks and not app.state.preview_queue.tasks
+        resume = await client.post("/api/indexing/queue/resume")
+        assert resume.json() == {"chats": 4, "previews": True}
+        await asyncio.wait_for(restored.started.wait(), 3)
+        assert [call[1] for call in restored.calls if call[0] == "scan"] == [5]
+        stop = await client.post("/api/indexing/queue/cancel")
+        assert stop.json() == {"chats": 4, "previews": True}
+        assert (await client.get("/api/indexing/queue")).json()["statuses"] == {"cancelled": 4}
+        assert (await client.get("/api/media/preview-analysis/queue")).json()[
+            "status"
+        ] == "cancelled"
+        assert (await client.get("/api/media")).json()["total"] == 1
+        assert (await client.post("/api/indexing/queue/resume")).json() == {
+            "chats": 0,
+            "previews": False,
+        }
+        async with app.state.db.sessions() as session:
+            assert (await session.get(Job, foreign_job_id)).status == "queued"

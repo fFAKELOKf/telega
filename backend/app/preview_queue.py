@@ -61,13 +61,24 @@ class PreviewQueue:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def pause(self, account_id: int) -> None:
+    async def operate(self, account_id: int, action: str) -> bool:
         async with self.control:
-            await self.cancel_task(account_id)
+            self.previews.files.check_account(account_id)
+            if action != "resume":
+                await self.cancel_task(account_id)
+            allowed = {"pause": WORKING, "resume": {"paused"}, "cancel": WORKING | {"paused"}}
             async with self.db.sessions.begin() as session:
                 state = await session.get(PreviewQueueState, account_id)
-                if state and state.status in WORKING:
-                    state.status = "paused"
+                if not state or state.status not in allowed[action]:
+                    return False
+                state.status = {"pause": "paused", "resume": "queued", "cancel": "cancelled"}[
+                    action
+                ]
+                if action == "cancel":
+                    state.pending_media_id = state.retry_at = state.error = None
+            if action == "resume":
+                self.spawn(account_id)
+            return True
 
     async def stop(self) -> None:
         async with self.control:

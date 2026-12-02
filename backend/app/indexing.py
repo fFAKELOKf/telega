@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -308,6 +309,39 @@ class Indexer:
             raise HTTPException(404, "Задача не найдена.")
         return job
 
+    @staticmethod
+    def change_job(job: Job, chat: Chat, action: str) -> None:
+        job.status = {"pause": "paused", "resume": "queued", "cancel": "cancelled"}[action]
+        job.finished_at = now() if action == "cancel" else None
+        job.error_message = None
+        chat.indexing_status = job.status
+
+    async def operate_queue(self, account_id: int, action: str) -> int:
+        async with self.control:
+            if self.telegram.authorized()[0].id != account_id:
+                raise HTTPException(409, "Аккаунт сменился.")
+            allowed = {"pause": WORKING, "resume": {"paused"}, "cancel": OPEN}
+            query = (
+                select(Job, Chat)
+                .join(Chat, Job.chat_id == Chat.id)
+                .where(Job.status.in_(allowed[action]), Chat.account_id == account_id)
+                .order_by(Job.id)
+            )
+            if action == "resume":
+                query = query.where(Chat.available.is_(True))
+            else:
+                async with self.db.sessions() as session:
+                    job_ids = (await session.scalars(query.with_only_columns(Job.id))).all()
+                await self.stop_tasks(job_ids)
+            async with self.db.sessions.begin() as session:
+                jobs = (await session.execute(query)).all()
+                for job, chat in jobs:
+                    self.change_job(job, chat, action)
+            if action == "resume":
+                for job, _ in jobs:
+                    self.spawn(job.id)
+            return len(jobs)
+
     async def operate(self, account_id: int, job_id: int, action: str) -> dict:
         async with self.control:
             async with self.db.sessions() as session:
@@ -320,7 +354,7 @@ class Indexer:
                 if job.status not in allowed[action]:
                     raise HTTPException(409, "Действие недоступно в текущем состоянии.")
             if action != "resume":
-                await self.stop_task(job_id)
+                await self.stop_tasks([job_id])
             async with self.db.sessions.begin() as session:
                 job = await self.owned_job(session, account_id, job_id)
                 if job.status not in allowed[action]:
@@ -338,24 +372,23 @@ class Indexer:
                     )
                     if competing:
                         raise HTTPException(409, "В чате уже есть другая незавершённая задача.")
-                job.status = {"pause": "paused", "resume": "queued", "cancel": "cancelled"}[action]
-                job.finished_at = now() if action == "cancel" else None
-                job.error_message = None
-                chat.indexing_status = job.status
+                self.change_job(job, chat, action)
             if action == "resume":
                 self.spawn(job_id)
             return job_info(job)
 
-    async def stop_task(self, job_id: int) -> None:
-        task = self.tasks.pop(job_id, None)
-        if task and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+    async def stop_tasks(self, job_ids: Iterable[int]) -> None:
+        tasks = []
+        for job_id in job_ids:
+            task = self.tasks.pop(job_id, None)
+            if task and task is not asyncio.current_task():
+                task.cancel()
+                tasks.append(task)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def stop(self) -> None:
         async with self.control:
-            for job_id in list(self.tasks):
-                await self.stop_task(job_id)
+            await self.stop_tasks(list(self.tasks))
 
     async def run(self, job_id: int) -> None:
         failures = 0

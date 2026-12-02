@@ -177,12 +177,22 @@ export function Gallery({
   showChat: boolean;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(640);
+  const [{ width, gap, minColumn, maxColumns }, setLayout] = useState({
+    width: 640,
+    gap: 16,
+    minColumn: 212,
+    maxColumns: Infinity,
+  });
   const columns =
-    view === "grid" ? Math.max(1, Math.floor((width + 16) / 228)) : 1;
+    view === "grid"
+      ? Math.min(
+          maxColumns,
+          Math.max(1, Math.floor((width + gap) / (minColumn + gap))),
+        )
+      : 1;
   const rowHeight =
     view === "grid"
-      ? Math.round((((width - (columns - 1) * 16) / columns) * 9) / 16) + 123
+      ? Math.round((((width - (columns - 1) * gap) / columns) * 9) / 16) + 105
       : view === "list"
         ? 78
         : 49;
@@ -190,19 +200,29 @@ export function Gallery({
     count: Math.ceil(items.length / columns),
     getScrollElement: () => viewport.current,
     estimateSize: () => rowHeight,
+    gap: view === "grid" ? gap : 0,
     overscan: 3,
   });
   useEffect(() => {
     if (!viewport.current) return;
-    const observer = new ResizeObserver(([entry]) =>
-      setWidth(entry.contentRect.width),
-    );
+    const observer = new ResizeObserver(([entry]) => {
+      const style = getComputedStyle(entry.target);
+      setLayout({
+        width: entry.contentRect.width,
+        gap: parseFloat(style.getPropertyValue("--gallery-gap")) || 16,
+        minColumn:
+          parseFloat(style.getPropertyValue("--gallery-min-column")) || 212,
+        maxColumns:
+          parseInt(style.getPropertyValue("--gallery-max-columns"), 10) ||
+          Infinity,
+      });
+    });
     observer.observe(viewport.current);
     return () => observer.disconnect();
   }, []);
   useEffect(() => {
     rows.measure();
-  }, [rowHeight, rows]);
+  }, [columns, gap, rowHeight, rows]);
 
   return (
     <div className="gallery-wrap">
@@ -221,6 +241,8 @@ export function Gallery({
             <div
               className={`virtual-row view-${view}`}
               key={row.key}
+              data-index={row.index}
+              ref={view === "grid" ? rows.measureElement : undefined}
               style={{
                 transform: `translateY(${row.start}px)`,
                 gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,

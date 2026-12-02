@@ -281,7 +281,7 @@ async def preview_queue_start(request: Request):
 
 @api.post("/media/preview-analysis/queue/pause")
 async def preview_queue_pause(request: Request):
-    await request.app.state.preview_queue.pause(authorized(request).id)
+    await request.app.state.preview_queue.operate(authorized(request).id, "pause")
     return {"ok": True}
 
 
@@ -344,11 +344,30 @@ async def indexing_queue(request: Request):
 async def enqueue_all_chats(request: Request, payload: QueueRequest | None = None):
     account_id = authorized(request).id
     await request.app.state.chats.refresh()
-    result = await request.app.state.indexer.start_all(account_id)
-    if payload and payload.include_previews:
-        await request.app.state.preview_queue.start(account_id)
-        result["previews_queued"] = True
+    state = request.app.state
+    async with state.queue_actions:
+        result = await state.indexer.start_all(account_id)
+        if payload and payload.include_previews:
+            await state.preview_queue.start(account_id)
+            result["previews_queued"] = True
     return result
+
+
+@api.post("/indexing/queue/{action}")
+async def control_indexing_queue(
+    request: Request,
+    action: Literal["pause", "resume", "cancel"],
+):
+    account_id = authorized(request).id
+    state = request.app.state
+    async with state.queue_actions:
+        if action == "resume":
+            chats = await state.indexer.operate_queue(account_id, action)
+            previews = await state.preview_queue.operate(account_id, action)
+        else:
+            previews = await state.preview_queue.operate(account_id, action)
+            chats = await state.indexer.operate_queue(account_id, action)
+    return {"chats": chats, "previews": previews}
 
 
 @api.get("/indexing/{job_id}/status")

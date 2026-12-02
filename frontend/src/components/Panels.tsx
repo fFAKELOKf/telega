@@ -5,6 +5,7 @@ import {
   Clock3,
   Database,
   HardDrive,
+  ListChecks,
   Pause,
   Play,
   RefreshCw,
@@ -22,6 +23,7 @@ import {
   statusNames,
 } from "../format";
 import type { Bin, Chat, Filters, Job, Settings, Stats } from "../types";
+import { usePreviewProgress } from "./LocalAnalysis";
 import { Button, Modal } from "./ui";
 
 export const openJobs = new Set(["queued", "running", "waiting", "paused"]);
@@ -40,15 +42,19 @@ type QueueStatus = {
   current: (Job & { title: string }) | null;
 };
 
-export function BulkIndexing() {
-  const client = useQueryClient();
-  const [includePreviews, setIncludePreviews] = useState(true);
-  const queue = useQuery({
+function useQueueStatus() {
+  return useQuery({
     queryKey: ["indexing-queue"],
     queryFn: ({ signal }) =>
       request<QueueStatus>("/indexing/queue", { signal }),
     refetchInterval: 3500,
   });
+}
+
+export function BulkIndexing({ openControls }: { openControls: () => void }) {
+  const client = useQueryClient();
+  const [includePreviews, setIncludePreviews] = useState(true);
+  const queue = useQueueStatus();
   const start = useMutation({
     mutationFn: () =>
       request<{ queued: number; previews_queued?: boolean }>(
@@ -69,7 +75,13 @@ export function BulkIndexing() {
   const statuses = state?.statuses ?? {};
 
   return (
-    <section className="progress-panel" aria-label="Общая индексация">
+    <section
+      className="progress-panel"
+      aria-label="Общая индексация"
+      data-indexing-active={Object.entries(statuses).some(
+        ([status, count]) => count > 0 && activeJobs.has(status),
+      )}
+    >
       <div className="progress-top">
         <div>
           <Button
@@ -79,6 +91,13 @@ export function BulkIndexing() {
           >
             <RefreshCw size={15} />{" "}
             {start.isPending ? "Добавляем чаты…" : "Индексировать все чаты"}
+          </Button>
+          <Button
+            size="small"
+            aria-label="Управление индексацией"
+            onClick={openControls}
+          >
+            <ListChecks size={16} /> Управление
           </Button>
           <label className="index-preview-option">
             <input
@@ -127,6 +146,107 @@ export function BulkIndexing() {
   );
 }
 
+const queueActions = {
+  pause: "Пауза",
+  resume: "Продолжить",
+  cancel: "Остановить",
+} as const;
+
+export function IndexQueueDialog({ close }: { close: () => void }) {
+  const client = useQueryClient();
+  const chats = useQueueStatus();
+  const previews = usePreviewProgress();
+  const statuses = chats.data?.statuses ?? {};
+  const activeChats = Object.entries(statuses).reduce(
+    (count, [status, total]) => count + (activeJobs.has(status) ? total : 0),
+    0,
+  );
+  const pausedChats = statuses.paused ?? 0;
+  const preview = previews.data;
+  const active =
+    activeChats > 0 || (!!preview && activeJobs.has(preview.status));
+  const paused = pausedChats > 0 || preview?.status === "paused";
+  const change = useMutation({
+    mutationFn: (action: keyof typeof queueActions) =>
+      request<{ chats: number; previews: boolean }>(
+        `/indexing/queue/${action}`,
+        { method: "POST" },
+      ),
+    onSuccess: () => {
+      for (const key of [
+        "indexing-queue",
+        "preview-queue",
+        "chats",
+        "chat",
+        "job",
+        "media",
+      ]) {
+        void client.invalidateQueries({ queryKey: [key] });
+      }
+    },
+  });
+
+  return (
+    <Modal title="Управление индексацией" close={close}>
+      <div className="form-stack">
+        {chats.data && (
+          <p className="muted">
+            Чаты в работе или очереди: {activeChats} · На паузе: {pausedChats}
+          </p>
+        )}
+        {preview && (
+          <p className="muted">
+            Превью · {statusNames[preview.status]} · Обработано:{" "}
+            {preview.indexed}
+          </p>
+        )}
+        {(chats.isError || previews.isError || change.isError) && (
+          <p className="error" role="alert">
+            {errorText(change.error ?? chats.error ?? previews.error)}
+          </p>
+        )}
+        {change.data && change.variables && (
+          <p className="muted" role="status">
+            {
+              {
+                pause: "Приостановлено",
+                resume: "Возобновлено",
+                cancel: "Остановлено",
+              }[change.variables]
+            }
+            {": "}чатов {change.data.chats}
+            {change.data.previews && " и очередь превью"}.
+          </p>
+        )}
+        <p className="muted">
+          Пауза сохраняет место остановки. Команда «Остановить» отменяет
+          оставшиеся задачи. Готовые результаты сохраняются.
+        </p>
+        <div className="modal-actions queue-actions">
+          <Button
+            disabled={!active || change.isPending}
+            onClick={() => change.mutate("pause")}
+          >
+            <Pause size={15} /> {queueActions.pause}
+          </Button>
+          <Button
+            disabled={!paused || change.isPending}
+            onClick={() => change.mutate("resume")}
+          >
+            <Play size={15} /> {queueActions.resume}
+          </Button>
+          <Button
+            disabled={(!active && !paused) || change.isPending}
+            onClick={() => change.mutate("cancel")}
+          >
+            <Square size={14} /> {queueActions.cancel}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 export function useIndexJob(chat: Chat | undefined) {
   const client = useQueryClient();
   const initial = chat?.job;
@@ -165,7 +285,11 @@ export function IndexProgress({
   if (job.status === "done" || job.status === "cancelled") return null;
   const active = activeJobs.has(job.status);
   return (
-    <section className="progress-panel" aria-live="polite">
+    <section
+      className="progress-panel"
+      data-indexing-active={activeJobs.has(job.status)}
+      aria-live="polite"
+    >
       <div className="progress-top">
         <div>
           <Activity size={18} />

@@ -15,6 +15,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Ellipsis,
   Film,
   LayoutGrid,
   List,
@@ -30,6 +31,7 @@ import {
   Star,
   Sun,
   Table2,
+  X,
 } from "lucide-react";
 import { useDeferredValue, useEffect, useRef, useState } from "react";
 import { errorText, params, request } from "./api";
@@ -43,6 +45,7 @@ import {
   IndexDialog,
   type IndexOptions,
   IndexProgress,
+  IndexQueueDialog,
   openJobs,
   SettingsDialog,
   StatsDialog,
@@ -372,9 +375,26 @@ function Workspace({
     duplicateCount?: number;
   } | null>(null);
   const [panel, setPanel] = useState<
-    "filters" | "index" | "stats" | "global-stats" | "settings" | null
+    | "filters"
+    | "index"
+    | "index-queue"
+    | "stats"
+    | "global-stats"
+    | "settings"
+    | null
   >(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsToggle = useRef<HTMLButtonElement>(null);
+  const toolsClose = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (toolsOpen) toolsClose.current?.focus();
+  }, [toolsOpen]);
+
+  function closeTools() {
+    setToolsOpen(false);
+    toolsToggle.current?.focus();
+  }
   const [error, setError] = useState("");
   const autoRefreshed = useRef(false);
   const autoStarted = useRef(new Set<number>());
@@ -643,7 +663,7 @@ function Workspace({
           ) : (
             <>
               {!chat && (
-                <div className="chat-heading">
+                <div className="chat-heading library-heading">
                   <div>
                     <h2 className="library-title">
                       {similarTo
@@ -675,7 +695,6 @@ function Workspace({
                   </Button>
                 </div>
               )}
-              {allChats && !duplicates && !similarTo && <BulkIndexing />}
               {similarTo && (
                 <Button
                   className="back-to-duplicates"
@@ -766,72 +785,128 @@ function Workspace({
                   </div>
                 </div>
               )}
-              {job && (
-                <IndexProgress
-                  job={job}
-                  pending={changeJob.isPending}
-                  action={(action) => changeJob.mutate({ id: job.id, action })}
-                />
-              )}
-              <div className="library-toolbar">
-                <label className="search-box">
-                  <Search size={18} />
-                  <input
-                    aria-label="Поиск медиа"
-                    placeholder={
-                      filters.recognized_only
-                        ? "Текст на изображении или в PDF"
-                        : "Имя файла, подпись, текст в файле"
-                    }
-                    maxLength={250}
-                    value={filters.q ?? ""}
-                    onChange={(e) => apply({ ...filters, q: e.target.value })}
-                  />
-                </label>
-                <Button
-                  onClick={() => setPanel("filters")}
-                  className={activeFilters ? "filter-active" : ""}
-                >
-                  <SlidersHorizontal size={16} /> Фильтры
-                  {activeFilters > 0 && (
-                    <span className="filter-count">{activeFilters}</span>
-                  )}
-                </Button>
-                {activeFilters > 0 && (
+              <div className="library-settings">
+                <div className="library-toolbar">
+                  <label className="search-box">
+                    <Search size={18} />
+                    <input
+                      aria-label="Поиск медиа"
+                      placeholder={
+                        filters.recognized_only
+                          ? "Текст на изображении или в PDF"
+                          : "Имя файла, подпись, текст в файле"
+                      }
+                      maxLength={250}
+                      value={filters.q ?? ""}
+                      onChange={(e) => apply({ ...filters, q: e.target.value })}
+                    />
+                  </label>
                   <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="Сбросить фильтры"
-                    onClick={() =>
-                      apply({
-                        q: filters.q,
-                        sort: filters.sort,
-                        order: filters.order,
-                      })
-                    }
+                    onClick={() => setPanel("filters")}
+                    aria-label="Фильтры"
+                    className={`filter-button${activeFilters ? " filter-active" : ""}`}
                   >
-                    <RotateCcw size={16} />
+                    <SlidersHorizontal size={16} />{" "}
+                    <span className="filter-label">Фильтры</span>
+                    {activeFilters > 0 && (
+                      <span className="filter-count">{activeFilters}</span>
+                    )}
                   </Button>
+                  {activeFilters > 0 && (
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      aria-label="Сбросить фильтры"
+                      onClick={() =>
+                        apply({
+                          q: filters.q,
+                          sort: filters.sort,
+                          order: filters.order,
+                        })
+                      }
+                    >
+                      <RotateCcw size={16} />
+                    </Button>
+                  )}
+                  <Button
+                    ref={toolsToggle}
+                    className="mobile-tools-toggle"
+                    size="icon"
+                    aria-label="Индексация и обработка"
+                    aria-expanded={toolsOpen}
+                    aria-controls="media-tools"
+                    onClick={() => setToolsOpen(true)}
+                  >
+                    <Ellipsis size={21} />
+                  </Button>
+                </div>
+                {toolsOpen && (
+                  <button
+                    className="mobile-tools-backdrop"
+                    type="button"
+                    aria-label="Закрыть панель"
+                    tabIndex={-1}
+                    onClick={closeTools}
+                  />
                 )}
-              </div>
-              <div className="analysis-toolbar">
-                <Button
-                  size="small"
-                  aria-pressed={!!filters.recognized_only}
-                  variant={filters.recognized_only ? "quiet" : "outline"}
-                  onClick={() =>
-                    apply({
-                      ...filters,
-                      recognized_only: filters.recognized_only
-                        ? undefined
-                        : true,
-                    })
-                  }
+                <section
+                  id="media-tools"
+                  className="media-tools"
+                  data-open={toolsOpen}
+                  aria-label="Индексация и обработка"
+                  onKeyDown={(event) => {
+                    if (toolsOpen && event.key === "Escape") {
+                      event.stopPropagation();
+                      closeTools();
+                    }
+                  }}
                 >
-                  Текст в файлах
-                </Button>
-                {allChats && <PreviewQueuePanel />}
-                {allChats && !similarTo && <AnalysisBatch />}
+                  <div className="mobile-tools-heading">
+                    <h2>Индексация и обработка</h2>
+                    <Button
+                      ref={toolsClose}
+                      size="icon"
+                      variant="ghost"
+                      aria-label="Закрыть инструменты"
+                      onClick={closeTools}
+                    >
+                      <X size={20} />
+                    </Button>
+                  </div>
+                  {allChats && !duplicates && !similarTo && (
+                    <BulkIndexing
+                      openControls={() => setPanel("index-queue")}
+                    />
+                  )}
+                  {job && (
+                    <IndexProgress
+                      job={job}
+                      pending={changeJob.isPending}
+                      action={(action) =>
+                        changeJob.mutate({ id: job.id, action })
+                      }
+                    />
+                  )}
+                  <div className="analysis-toolbar">
+                    <Button
+                      size="small"
+                      aria-pressed={!!filters.recognized_only}
+                      variant={filters.recognized_only ? "quiet" : "outline"}
+                      onClick={() =>
+                        apply({
+                          ...filters,
+                          recognized_only: filters.recognized_only
+                            ? undefined
+                            : true,
+                        })
+                      }
+                    >
+                      Текст в файлах
+                    </Button>
+                    {allChats && <PreviewQueuePanel />}
+                    {allChats && !similarTo && <AnalysisBatch />}
+                  </div>
+                </section>
               </div>
               <div className="gallery-toolbar">
                 <div className="type-tabs">
@@ -1064,6 +1139,9 @@ function Workspace({
           apply={apply}
           close={() => setPanel(null)}
         />
+      )}
+      {panel === "index-queue" && (
+        <IndexQueueDialog close={() => setPanel(null)} />
       )}
       {panel === "index" && chat && (
         <IndexDialog

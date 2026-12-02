@@ -1302,3 +1302,14 @@ label:has(> select) {
     transition-duration: 0s !important;
   }
 }
+
+.library-title {
+  font-size: clamp(21px, 3vw, 29px);
+  line-height: 1.2;
+}
+.library-entry {
+  margin-bottom: 8px;
+}
+.back-to-duplicates {
+  align-self: flex-start;
+}

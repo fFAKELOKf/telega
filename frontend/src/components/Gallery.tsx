@@ -18,7 +18,7 @@ import {
   formatTime,
   mediaTypes,
 } from "../format";
-import type { Chat, Media } from "../types";
+import type { Media } from "../types";
 import { Button } from "./ui";
 
 export type View = "grid" | "list" | "table";
@@ -77,10 +77,12 @@ function Card({
   item,
   selected,
   choose,
+  showChat,
 }: {
   item: Media;
   selected: boolean;
   choose: (play?: boolean) => void;
+  showChat: boolean;
 }) {
   return (
     <article className={`media-card${selected ? " selected" : ""}`}>
@@ -110,9 +112,13 @@ function Card({
             .filter(Boolean)
             .join(" · ")}
         </p>
-        {item.sender_name && (
-          <p className="card-sender" title={item.sender_name}>
-            {item.sender_name}
+        {(showChat || item.sender_name) && (
+          <p
+            className="card-sender"
+            title={showChat ? item.chat_title : (item.sender_name ?? undefined)}
+          >
+            {showChat ? item.chat_title : item.sender_name}
+            {item.duplicate_count && ` · Копий: ${item.duplicate_count}`}
           </p>
         )}
         <div className="card-actions">
@@ -160,11 +166,13 @@ export function Gallery({
   view,
   selected,
   select,
+  showChat,
 }: {
   items: Media[];
   view: View;
   selected: number | null;
   select: (media: Media, play?: boolean) => void;
+  showChat: boolean;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(640);
@@ -223,6 +231,7 @@ export function Gallery({
                     <Card
                       key={item.id}
                       item={item}
+                      showChat={showChat}
                       selected={selected === item.id}
                       choose={(play) => select(item, play)}
                     />
@@ -241,9 +250,16 @@ export function Gallery({
                         )}
                         <span>
                           <strong>{displayName(item)}</strong>
-                          {view === "list" && (
-                            <small>
-                              {item.sender_name || mediaTypes[item.media_type]}
+                          {(showChat || view === "list") && (
+                            <small
+                              title={showChat ? item.chat_title : undefined}
+                            >
+                              {showChat
+                                ? item.chat_title
+                                : item.sender_name ||
+                                  mediaTypes[item.media_type]}
+                              {item.duplicate_count &&
+                                ` · Копий: ${item.duplicate_count}`}
                             </small>
                           )}
                         </span>
@@ -273,14 +289,18 @@ function canPlay(item: Media) {
 
 export function MediaDetails({
   item,
-  chat,
+  duplicateCount,
+  showDuplicates,
+  openChat,
   initiallyPlaying,
   close,
   saved,
   save,
 }: {
   item: Media;
-  chat: Chat;
+  duplicateCount?: number;
+  showDuplicates?: () => void;
+  openChat?: () => void;
   initiallyPlaying: boolean;
   close: () => void;
   saved: boolean;
@@ -419,7 +439,9 @@ export function MediaDetails({
             Отправитель: item.sender_name,
             "ID отправителя": item.sender_id,
             "ID сообщения": item.message_id,
-            "ID чата": chat.telegram_chat_id,
+            Чат: item.chat_title,
+            "ID чата": item.telegram_chat_id,
+            ...(duplicateCount ? { "Копий в индексе": duplicateCount } : {}),
             Тема: item.topic_id,
           }).map(([key, value]) => (
             <div key={key}>
@@ -443,6 +465,12 @@ export function MediaDetails({
           </div>
         )}
         <div className="detail-actions">
+          {showDuplicates && (
+            <Button onClick={showDuplicates}>Показать все копии</Button>
+          )}
+          {openChat && (
+            <Button onClick={openChat}>Открыть чат в медиатеке</Button>
+          )}
           {item.message_link && (
             <Button asChild>
               <a href={item.message_link} target="_blank" rel="noreferrer">

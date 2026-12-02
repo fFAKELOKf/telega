@@ -531,3 +531,89 @@ async def test_cancel_running_index_does_not_complete(app_context):
     assert response.json()["status"] == "cancelled" and response.json()["processed_messages"] == 0
     assert (await client.post(f"/api/indexing/{job_id}/resume")).status_code == 409
     assert (await client.get(f"/api/chats/{chat['id']}")).json()["history_complete"] is False
+
+
+async def test_library_search_and_duplicate_visibility(indexed):
+    client, app, chat_id = indexed
+    account = app.state.telegram.account
+    archive = await select_chat(client, "Документы проекта")
+    async with app.state.db.sessions.begin() as session:
+        source = await session.scalar(
+            select(Media).where(
+                Media.chat_id == chat_id,
+                Media.message_id == 7,
+            )
+        )
+        other = Account(telegram_user_id=582)
+        session.add(other)
+        await session.flush()
+        foreign = Chat(
+            account_id=other.id,
+            telegram_chat_id=52,
+            chat_type="private",
+            title="Другой аккаунт",
+        )
+        hidden = Chat(
+            account_id=account.id,
+            telegram_chat_id=53,
+            chat_type="private",
+            title="Недоступный",
+            available=False,
+        )
+        session.add_all([foreign, hidden])
+        await session.flush()
+
+        def attachment(target_id, owner, message_id, title, **changes):
+            return Media(
+                **{
+                    "chat_id": target_id,
+                    "account_id": owner,
+                    "message_id": message_id,
+                    "file_name": title,
+                    "file_size": source.file_size,
+                    "media_type": "video",
+                    "telegram_document_id": source.telegram_document_id,
+                    "message_date": iso_date(DATE),
+                    **changes,
+                }
+            )
+
+        photo = attachment(archive["id"], account.id, 14, None, media_type="photo", extension="jpg")
+        external = attachment(foreign.id, other.id, 15, "Летний секрет.mp4")
+        session.add_all(
+            [
+                attachment(archive["id"], account.id, 11, "Копия в архиве.mp4"),
+                attachment(
+                    archive["id"], account.id, 12, source.file_name, telegram_document_id=3077
+                ),
+                attachment(hidden.id, account.id, 13, "Летний закрытый.mp4"),
+                photo,
+                external,
+                attachment(archive["id"], account.id, 16, "Удалённый.mp4", is_deleted=True),
+                attachment(archive["id"], account.id, 17, "Без ID.mp4", telegram_document_id=None),
+                attachment(
+                    archive["id"], account.id, 18, "Второй без ID.mp4", telegram_document_id=None
+                ),
+            ]
+        )
+        await session.flush()
+        external_id = external.id
+        photo_id = photo.id
+        source_id = source.id
+
+    results = (await client.get("/api/media", params={"q": "летний"})).json()["items"]
+    assert {item["chat_id"] for item in results} == {chat_id, archive["id"]}
+    assert {item["chat_title"] for item in results} == {"Общий архив", "Документы проекта"}
+
+    result = await client.get("/api/media?duplicates=true&limit=1")
+    assert result.status_code == 200, result.text
+    first = result.json()
+    assert first["total"] == 2 and first["next_offset"] == 1
+    assert first["items"][0]["duplicate_count"] == 2
+    filtered = (await client.get("/api/media?duplicates=true&q=архиве")).json()
+    assert filtered["total"] == 1 and filtered["items"][0]["duplicate_count"] == 2
+    copies = (await client.get(f"/api/media?duplicate_of={source_id}")).json()
+    assert {item["message_id"] for item in copies["items"]} == {7, 11}
+    assert (await client.get(f"/api/media?duplicate_of={photo_id}")).json()["total"] == 0
+    assert (await client.get(f"/api/media?duplicate_of={external_id}")).status_code == 404
+    assert not app.state.telegram.client.offsets

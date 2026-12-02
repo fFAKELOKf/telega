@@ -116,7 +116,7 @@ function Sidebar({
   loggingOut,
 }: {
   selected: number | null;
-  choose: (id: number) => void;
+  choose: (id: number | null) => void;
   refresh: () => void;
   refreshing: boolean;
   open: boolean;
@@ -220,6 +220,23 @@ function Sidebar({
         </select>
       </div>
       <nav className="chat-list">
+        <button
+          className={`chat-row library-entry${selected === null ? " selected" : ""}`}
+          type="button"
+          aria-current={selected === null ? "true" : undefined}
+          onClick={() => {
+            choose(null);
+            close();
+          }}
+        >
+          <span className="avatar">
+            <Search size={18} />
+          </span>
+          <span className="chat-entry">
+            <strong>Все чаты</strong>
+            <small>Поиск по индексу</small>
+          </span>
+        </button>
         {results.isPending && (
           <p className="muted list-note">Загружаем чаты…</p>
         )}
@@ -337,6 +354,9 @@ function Workspace({
   const client = useQueryClient();
   const [selected, setSelected] = useState<number | null>(null);
   const [page, setPage] = useState(0);
+  const [duplicates, setDuplicates] = useState(false);
+  const [duplicateOf, setDuplicateOf] = useState<number | null>(null);
+  const allChats = selected === null;
   const [view, setView] = useState<View>("grid");
   const [filters, setFilters] = useState<Filters>({});
   const deferred = useDeferredValue(filters);
@@ -344,6 +364,7 @@ function Workspace({
     id: number;
     play: boolean;
     key: number;
+    duplicateCount?: number;
   } | null>(null);
   const [panel, setPanel] = useState<
     "filters" | "index" | "stats" | "global-stats" | "settings" | null
@@ -365,13 +386,20 @@ function Workspace({
   const busy = !!job && openJobs.has(job.status);
 
   const media = useQuery({
-    queryKey: ["media", selected, deferred, page],
-    queryFn: ({ signal }) =>
-      request<MediaPage>(
-        `/chats/${selected}/media${params({ ...deferred, offset: page * pageSize, limit: pageSize })}`,
+    queryKey: ["media", selected, deferred, page, duplicates, duplicateOf],
+    queryFn: ({ signal }) => {
+      const path = allChats ? "/media" : `/chats/${selected}/media`;
+      return request<MediaPage>(
+        `${path}${params({
+          ...deferred,
+          offset: page * pageSize,
+          limit: pageSize,
+          duplicates: allChats && duplicates ? true : undefined,
+          duplicate_of: allChats ? duplicateOf : undefined,
+        })}`,
         { signal },
-      ),
-    enabled: selected !== null,
+      );
+    },
     placeholderData: keepPreviousData,
     refetchInterval: working ? 2200 : 12000,
   });
@@ -424,6 +452,7 @@ function Workspace({
   useEffect(() => {
     if (job?.status === "done") {
       void client.invalidateQueries({ queryKey: ["media", job.chat_id] });
+      void client.invalidateQueries({ queryKey: ["media", null] });
       void client.invalidateQueries({ queryKey: ["chat", job.chat_id] });
       void client.invalidateQueries({ queryKey: ["chats"] });
     }
@@ -463,14 +492,16 @@ function Workspace({
     onMutate: () => setError(""),
     onSuccess: (_, id) => {
       void client.invalidateQueries({ queryKey: ["item", id] });
-      void client.invalidateQueries({ queryKey: ["media", selected] });
+      void client.invalidateQueries({ queryKey: ["media"] });
     },
     onError: (failure) => setError(errorText(failure)),
   });
 
-  function openChat(id: number) {
+  function openChat(id: number | null) {
     if (selected === id) return;
     setSelected(id);
+    setDuplicates(false);
+    setDuplicateOf(null);
     setItem(null);
     setPage(0);
     setFilters({});
@@ -482,8 +513,13 @@ function Workspace({
     setFilters(next);
   }
 
-  function pick(id: number, play = false) {
-    setItem((previous) => ({ id, play, key: (previous?.key ?? 0) + 1 }));
+  function pick(id: number, play = false, duplicateCount?: number) {
+    setItem((previous) => ({
+      id,
+      play,
+      key: (previous?.key ?? 0) + 1,
+      duplicateCount,
+    }));
   }
 
   const activeFilters = Object.entries(filters).filter(
@@ -580,86 +616,112 @@ function Workspace({
               title="Не удалось загрузить чат"
               text={errorText(chatState.error)}
             />
-          ) : !chat ? (
-            <Blank
-              title={selected ? "Загружаем чат…" : "Выберите чат"}
-              text={
-                selected
-                  ? undefined
-                  : "Медиа появятся после индексации истории выбранного чата."
-              }
-            >
-              {!selected && (
-                <Button
-                  className="mobile-menu"
-                  onClick={() => setSidebarOpen(true)}
-                >
-                  Открыть чаты
-                </Button>
-              )}
-            </Blank>
+          ) : !allChats && !chat ? (
+            <Blank title="Загружаем чат…" />
           ) : (
             <>
-              <div className="chat-heading">
-                <div>
-                  <div className="chat-title">
-                    <h2>{chat.title}</h2>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={
-                        chat.favorite ? "Убрать из избранного" : "В избранное"
-                      }
-                      disabled={favorite.isPending}
-                      onClick={() => favorite.mutate(chat)}
-                    >
-                      <Star
-                        size={19}
-                        fill={chat.favorite ? "currentColor" : "none"}
-                      />
-                    </Button>
+              {!chat && (
+                <div className="chat-heading">
+                  <div>
+                    <h2 className="library-title">
+                      {duplicateOf ? "Копии файла" : "Все чаты"}
+                    </h2>
+                    <p className="muted">
+                      {duplicates
+                        ? "Совпадения по идентификатору вложения Telegram."
+                        : "Поиск по проиндексированным сообщениям, включая архив."}
+                    </p>
                   </div>
-                  <p className="muted">
-                    {chatTypes[chat.chat_type]} ·{" "}
-                    {formatNumber(chat.media_count)} медиа · {syncLabel(chat)}
-                  </p>
+                  <Button
+                    aria-pressed={duplicates}
+                    className={duplicates ? "filter-active" : ""}
+                    onClick={() => {
+                      setDuplicates(!duplicates);
+                      setDuplicateOf(null);
+                      setPage(0);
+                      setItem(null);
+                    }}
+                  >
+                    Дубликаты
+                  </Button>
                 </div>
-                <div className="chat-heading-actions">
-                  <Button
-                    onClick={() => setPanel("index")}
-                    disabled={starting || busy}
-                  >
-                    <RefreshCw size={16} /> <span>Индексация</span>
-                  </Button>
-                  <Button
-                    size="icon"
-                    aria-label="Статистика чата"
-                    onClick={() => setPanel("stats")}
-                  >
-                    <BarChart3 size={18} />
-                  </Button>
-                  <details className="export-menu">
-                    <summary
-                      className="button outline icon-button"
-                      title="Экспорт"
-                      aria-label="Экспорт"
-                    >
-                      <Download size={18} />
-                    </summary>
-                    <div>
-                      {["csv", "xlsx", "json"].map((format) => (
-                        <a
-                          key={format}
-                          href={`/api/chats/${chat.id}/export${params({ ...filters, format })}`}
-                          download
-                        >
-                          {format.toUpperCase()}
-                        </a>
-                      ))}
+              )}
+              {duplicateOf && (
+                <Button
+                  className="back-to-duplicates"
+                  size="small"
+                  variant="ghost"
+                  onClick={() => {
+                    setDuplicateOf(null);
+                    setPage(0);
+                    setItem(null);
+                  }}
+                >
+                  <ChevronLeft size={16} /> Все дубликаты
+                </Button>
+              )}
+              {chat && (
+                <div className="chat-heading">
+                  <div>
+                    <div className="chat-title">
+                      <h2>{chat.title}</h2>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        aria-label={
+                          chat.favorite ? "Убрать из избранного" : "В избранное"
+                        }
+                        disabled={favorite.isPending}
+                        onClick={() => favorite.mutate(chat)}
+                      >
+                        <Star
+                          size={19}
+                          fill={chat.favorite ? "currentColor" : "none"}
+                        />
+                      </Button>
                     </div>
-                  </details>
+                    <p className="muted">
+                      {chatTypes[chat.chat_type]} ·{" "}
+                      {formatNumber(chat.media_count)} медиа · {syncLabel(chat)}
+                    </p>
+                  </div>
+                  <div className="chat-heading-actions">
+                    <Button
+                      onClick={() => setPanel("index")}
+                      disabled={starting || busy}
+                    >
+                      <RefreshCw size={16} /> <span>Индексация</span>
+                    </Button>
+                    <Button
+                      size="icon"
+                      aria-label="Статистика чата"
+                      onClick={() => setPanel("stats")}
+                    >
+                      <BarChart3 size={18} />
+                    </Button>
+                    <details className="export-menu">
+                      <summary
+                        className="button outline icon-button"
+                        title="Экспорт"
+                        aria-label="Экспорт"
+                      >
+                        <Download size={18} />
+                      </summary>
+                      <div>
+                        {["csv", "xlsx", "json"].map((format) => (
+                          <a
+                            key={format}
+                            href={`/api/chats/${chat.id}/export${params({ ...filters, format })}`}
+                            download
+                          >
+                            {format.toUpperCase()}
+                          </a>
+                        ))}
+                      </div>
+                    </details>
+                  </div>
                 </div>
-              </div>
+              )}
               {job && (
                 <IndexProgress
                   job={job}
@@ -793,18 +855,23 @@ function Workspace({
                 />
               ) : loaded && data.items.length > 0 ? (
                 <Gallery
-                  key={`${chat.id}-${view}-${page}`}
+                  key={`${selected}-${view}-${page}-${duplicates}-${duplicateOf}`}
                   items={data.items}
                   view={view}
                   selected={item?.id ?? null}
-                  select={(target, play) => pick(target.id, play)}
+                  select={(target, play) =>
+                    pick(target.id, play, target.duplicate_count)
+                  }
+                  showChat={allChats}
                 />
               ) : (
                 <Blank
                   title={
                     media.isPending || media.isPlaceholderData
                       ? "Загружаем медиа…"
-                      : "Медиа не найдены"
+                      : duplicates
+                        ? "Дубликаты не найдены"
+                        : "Медиа не найдены"
                   }
                   text={
                     working
@@ -841,12 +908,23 @@ function Workspace({
           )}
         </main>
         {item &&
-          chat &&
           (details.data ? (
             <MediaDetails
               key={item.key}
               item={details.data}
-              chat={chat}
+              duplicateCount={item.duplicateCount}
+              showDuplicates={
+                item.duplicateCount && !duplicateOf
+                  ? () => {
+                      setDuplicateOf(item.id);
+                      setItem(null);
+                      apply({});
+                    }
+                  : undefined
+              }
+              openChat={
+                allChats ? () => openChat(details.data.chat_id) : undefined
+              }
               initiallyPlaying={item.play}
               close={() => setItem(null)}
               saved={copy.isPending && copy.variables === item.id}
@@ -861,7 +939,7 @@ function Workspace({
             </aside>
           ))}
       </div>
-      {panel === "filters" && chat && (
+      {panel === "filters" && (
         <FilterDialog
           chat={chat}
           filters={filters}

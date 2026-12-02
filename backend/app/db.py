@@ -73,6 +73,13 @@ class Media(Base):
         Index("ix_media_chat_size", "chat_id", "is_deleted", "file_size", "id"),
         Index("ix_media_chat_type", "chat_id", "is_deleted", "media_type", "id"),
         Index("ix_media_account_message", "account_id", "message_id"),
+        Index(
+            "ix_media_account_attachment",
+            "account_id",
+            "is_deleted",
+            "telegram_document_id",
+            "chat_id",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

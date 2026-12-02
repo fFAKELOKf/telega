@@ -41,7 +41,7 @@ export function FilterDialog({
   apply,
   close,
 }: {
-  chat: Chat;
+  chat?: Chat;
   filters: Filters;
   apply: (filters: Filters) => void;
   close: () => void;
@@ -58,13 +58,13 @@ export function FilterDialog({
     queryFn: ({ signal }) => request<Preset[]>("/presets", { signal }),
   });
   const topics = useQuery({
-    queryKey: ["topics", chat.id, topicSearch, topicCursor],
+    queryKey: ["topics", chat?.id, topicSearch, topicCursor],
     queryFn: ({ signal }) =>
       request<TopicPage>(
-        `/chats/${chat.id}/topics${params({ q: topicSearch, ...topicCursor })}`,
+        `/chats/${chat?.id}/topics${params({ q: topicSearch, ...topicCursor })}`,
         { signal },
       ),
-    enabled: chat.forum,
+    enabled: chat?.forum,
   });
   const save = useMutation({
     mutationFn: () =>
@@ -401,7 +401,7 @@ export function FilterDialog({
               <option value="false">Нет</option>
             </select>
           </label>
-          {chat.forum && (
+          {chat?.forum && (
             <>
               <label>
                 Поиск темы

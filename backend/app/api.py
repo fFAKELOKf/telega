@@ -191,24 +191,15 @@ async def list_media(
 ):
     account = authorized(request)
     db = request.app.state.db
-    criteria = catalog.predicate(account.id, chat_id, filters, db.fts)
     async with db.sessions() as session:
         chat = await owned_chat(session, account.id, chat_id)
-        results = (
-            await session.scalars(
-                select(Media)
-                .where(*criteria)
-                .order_by(*catalog.order_by(filters))
-                .offset(filters.offset)
-                .limit(filters.limit + 1)
-            )
-        ).all()
-        total = await session.scalar(select(func.count()).select_from(Media).where(*criteria))
-    return {
-        "items": [catalog.media_info(item, chat) for item in results[: filters.limit]],
-        "total": total,
-        "next_offset": filters.offset + filters.limit if len(results) > filters.limit else None,
-    }
+    return await catalog.page_media(db, account.id, filters, chat)
+
+
+@api.get("/media")
+async def library_media(request: Request, filters: Annotated[catalog.LibraryFilters, Query()]):
+    account = authorized(request)
+    return await catalog.page_media(request.app.state.db, account.id, filters)
 
 
 async def media_record(request: Request, media_id: int) -> tuple[Media, Chat]:

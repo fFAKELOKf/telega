@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from fastapi import HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from openpyxl import Workbook
 from pydantic import BaseModel, Field, model_validator
@@ -92,6 +93,11 @@ class Filters(BaseModel):
 class PageFilters(Filters):
     offset: int = Field(0, ge=0, le=10_000_000)
     limit: int = Field(60, ge=1, le=150)
+
+
+class LibraryFilters(PageFilters):
+    duplicates: bool = False
+    duplicate_of: int | None = Field(None, ge=1)
 
 
 class ExportFilters(Filters):
@@ -231,9 +237,84 @@ def order_by(filters: Filters) -> tuple:
 def media_info(item: Media, chat: Chat) -> dict:
     return {
         **fields(item, "local_file_path", "thumbnail_path", "last_seen_job_id", "is_deleted"),
+        "chat_title": chat.title,
+        "telegram_chat_id": chat.telegram_chat_id,
         "local": item.local_file_path is not None,
         "protected": item.protected or chat.protected,
         "message_link": message_link(chat, item.message_id, item.topic_id),
+    }
+
+
+def attachment_kind():
+    # Only native photos receive a JPG extension without a filename from metadata().
+    # Document filenames and extensions are populated together.
+    return case(
+        (
+            (Media.media_type == "photo") & Media.file_name.is_(None) & (Media.extension == "jpg"),
+            "photo",
+        ),
+        else_="document",
+    )
+
+
+async def page_media(
+    db: Database,
+    account_id: int,
+    filters: PageFilters,
+    chat: Chat | None = None,
+) -> dict:
+    criteria = predicate(account_id, chat.id if chat else None, filters, db.fts)
+    query = select(Media, Chat).join(Chat, Chat.id == Media.chat_id)
+    async with db.sessions() as session:
+        duplicate_mode = isinstance(filters, LibraryFilters) and (
+            filters.duplicates or filters.duplicate_of is not None
+        )
+        if duplicate_mode:
+            visible = predicate(account_id, None, Filters(), db.fts)
+            kind = attachment_kind()
+            file_id = Media.telegram_document_id
+            groups = select(
+                file_id.label("file_id"),
+                kind.label("kind"),
+                func.count().label("copies"),
+            ).where(*visible, file_id.is_not(None))
+            if filters.duplicate_of is not None:
+                seed = (
+                    await session.execute(
+                        select(file_id, kind).where(
+                            *visible, Media.id == filters.duplicate_of, file_id.is_not(None)
+                        )
+                    )
+                ).one_or_none()
+                if seed is None:
+                    raise HTTPException(404, "Файл для сравнения не найден.")
+                groups = groups.where(file_id == seed[0], kind == seed[1])
+            duplicates = groups.group_by(file_id, kind).having(func.count() > 1).subquery()
+            query = query.join(
+                duplicates, (file_id == duplicates.c.file_id) & (kind == duplicates.c.kind)
+            )
+            query = query.add_columns(duplicates.c.copies)
+        query = query.where(*criteria)
+        total = await session.scalar(
+            select(func.count()).select_from(
+                query.with_only_columns(Media.id, maintain_column_froms=True).subquery()
+            )
+        )
+        results = (
+            await session.execute(
+                query.order_by(*order_by(filters)).offset(filters.offset).limit(filters.limit + 1)
+            )
+        ).all()
+    items = []
+    for row in results[: filters.limit]:
+        values = media_info(row[0], row[1])
+        if duplicate_mode:
+            values["duplicate_count"] = row[2]
+        items.append(values)
+    return {
+        "items": items,
+        "total": total,
+        "next_offset": filters.offset + filters.limit if len(results) > filters.limit else None,
     }
 
 

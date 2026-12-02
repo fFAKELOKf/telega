@@ -45,6 +45,9 @@ export type Job = {
 
 export type Media = {
   id: number;
+  chat_title: string;
+  telegram_chat_id: number;
+  duplicate_count?: number;
   chat_id: number;
   message_id: number;
   sender_id: number | null;

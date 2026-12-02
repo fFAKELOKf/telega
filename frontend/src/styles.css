@@ -868,18 +868,33 @@ label:has(> select) {
   padding: 8px 0 9px;
   display: flex;
   gap: 6px;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   color: var(--muted);
   font-size: 12px;
   border-top: 1px solid var(--border);
 }
-.page-controls span {
+.page-controls > span {
   margin-right: 8px;
 }
 .page-controls .icon-button {
   min-height: 28px;
   width: 30px;
+}
+
+.page-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.page-picker input {
+  width: 62px;
+  min-height: 28px;
+  padding: 3px 6px;
+}
+.page-picker .small-button {
+  min-height: 28px;
 }
 .blank {
   flex: 1;

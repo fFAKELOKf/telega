@@ -80,6 +80,8 @@ const viewOptions = [
   ["table", "Таблица", Table2],
 ] as const;
 const pageSize = 120;
+// PageFilters in the API allows offsets through 10,000,000.
+const maxPage = Math.floor(10_000_000 / pageSize);
 
 function Avatar({ chat }: { chat: Chat }) {
   const [failed, setFailed] = useState(false);
@@ -544,6 +546,13 @@ function Workspace({
   ).length;
   const data = media.data;
   const loaded = !media.isPlaceholderData && data !== undefined;
+  const lastPage = Math.min(
+    maxPage,
+    Math.max(0, Math.ceil((data?.total ?? 0) / pageSize) - 1),
+  );
+  useEffect(() => {
+    if (loaded && deferred === filters && page > lastPage) setPage(lastPage);
+  }, [deferred, filters, lastPage, loaded, page]);
   const startIndex =
     data?.total && loaded && data.items.length ? page * pageSize + 1 : 0;
   const endIndex = startIndex ? startIndex + (data?.items.length ?? 1) - 1 : 0;
@@ -958,10 +967,47 @@ function Workspace({
                   >
                     <ChevronLeft size={17} />
                   </Button>
+                  {lastPage > 0 && (
+                    <form
+                      className="page-picker"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        const number = Number(
+                          new FormData(event.currentTarget).get("page"),
+                        );
+                        if (
+                          Number.isInteger(number) &&
+                          number >= 1 &&
+                          number <= lastPage + 1
+                        ) {
+                          setPage(number - 1);
+                        }
+                      }}
+                    >
+                      <label htmlFor="gallery-page">Страница</label>
+                      <input
+                        key={page}
+                        id="gallery-page"
+                        name="page"
+                        aria-label="Номер страницы"
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={lastPage + 1}
+                        step={1}
+                        required
+                        defaultValue={page + 1}
+                      />
+                      <span>из {formatNumber(lastPage + 1)}</span>
+                      <Button size="small" type="submit">
+                        Перейти
+                      </Button>
+                    </form>
+                  )}
                   <Button
                     size="icon"
                     aria-label="Следующая страница"
-                    disabled={data.next_offset === null}
+                    disabled={data.next_offset === null || page >= lastPage}
                     onClick={() => setPage(page + 1)}
                   >
                     <ChevronRight size={17} />

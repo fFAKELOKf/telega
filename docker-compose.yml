@@ -2,9 +2,11 @@ services:
   media:
     image: "${TMB_IMAGE:-telegram-media-browser:local}"
     build: .
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${TMB_PORT:-4173}:4173"
     environment:
+      TMB_ALLOWED_HOSTS: "${TMB_ALLOWED_HOSTS:-}"
       TMB_API_ID: "${TMB_API_ID:-}"
       TMB_API_HASH: "${TMB_API_HASH:-}"
       TMB_CACHE_MB: "${TMB_CACHE_MB:-512}"

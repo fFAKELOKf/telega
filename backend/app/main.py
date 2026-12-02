@@ -1,4 +1,5 @@
 import asyncio
+import os
 import secrets
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
@@ -30,6 +31,8 @@ POLICY = (
 def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
     config = config or Config()
     token = secrets.token_urlsafe(32)
+    remote_hosts = {h.strip().lower() for h in os.getenv('TMB_ALLOWED_HOSTS', '').split(',') if h.strip()} - LOOPBACK
+    allowed_hosts = LOOPBACK | remote_hosts
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -85,7 +88,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         except ValueError:
             return JSONResponse({"detail": "Недействительный Host."}, status_code=400)
         if (
-            host.hostname not in LOOPBACK
+            host.hostname not in allowed_hosts
             or host.username
             or host.password
             or host.path
@@ -96,7 +99,8 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         if request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
             fetch_site = request.headers.get("sec-fetch-site")
-            if (origin and origin.lower() != f"{request.url.scheme}://{raw_host.lower()}") or (
+            expected_scheme = "https" if host.hostname in remote_hosts else request.url.scheme
+            if (origin and origin.lower() != f"{expected_scheme}://{raw_host.lower()}") or (
                 fetch_site and fetch_site not in {"same-origin", "none"}
             ):
                 return JSONResponse({"detail": "Запрос с другого сайта отклонён."}, status_code=403)
@@ -117,9 +121,9 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         return response
 
     @app.get("/api/local")
-    async def local():
+    async def local(request: Request):
         response = JSONResponse({"ok": True})
-        response.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/api")
+        response.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/api", secure=request.url.hostname in remote_hosts)
         return response
 
     @app.exception_handler(RequestValidationError)

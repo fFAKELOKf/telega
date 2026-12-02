@@ -1,0 +1,445 @@
+import asyncio
+import re
+import tempfile
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import HTTPException
+from sqlalchemy import select, update
+from starlette.responses import Response, StreamingResponse
+from telethon import errors, types
+
+from .db import Chat, Database, Media
+from .metadata import metadata
+from .telegram import Telegram
+
+BLOCK = 512 * 1024
+FILE_REFERENCE_ERRORS = (
+    errors.FileReferenceExpiredError,
+    errors.FileReferenceEmptyError,
+    errors.FileReferenceInvalidError,
+    errors.FilerefUpgradeNeededError,
+)
+SAFE_INLINE = {
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "video/quicktime",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/wav",
+    "audio/webm",
+    "audio/flac",
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+}
+
+
+MIME_BY_EXTENSION = {
+    "mp4": "video/mp4",
+    "m4v": "video/mp4",
+    "webm": "video/webm",
+    "mov": "video/quicktime",
+    "mp3": "audio/mpeg",
+    "oga": "audio/ogg",
+    "ogg": "audio/ogg",
+    "opus": "audio/ogg",
+    "m4a": "audio/mp4",
+    "flac": "audio/flac",
+    "wav": "audio/wav",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "avif": "image/avif",
+}
+
+
+def read_range(requested: str | None, size: int) -> tuple[int, int, bool]:
+    if requested is None:
+        return 0, size - 1, False
+    invalid = HTTPException(
+        416,
+        "Диапазон недоступен.",
+        headers={"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"},
+    )
+    match = re.fullmatch(r"bytes=(\d{0,20})-(\d{0,20})", requested.strip(), flags=re.ASCII | re.I)
+    if not match or size <= 0:
+        raise invalid
+    left, right = match.groups()
+    if left:
+        start = int(left)
+        end = min(int(right), size - 1) if right else size - 1
+        if start >= size or end < start:
+            raise invalid
+    elif right and int(right):
+        start, end = max(0, size - int(right)), size - 1
+    else:
+        raise invalid
+    return start, end, True
+
+
+def content_name(name: str | None, media: Media) -> str:
+    leaf = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    clean = re.sub(r'[\x00-\x1f\x7f<>:"|?*\u202a-\u202e\u2066-\u2069]', "_", leaf).strip(" .")
+    extension = re.sub(r"[^a-z0-9]", "", (media.extension or "").lower())[:10]
+    return clean[:180] or (f"telegram-{media.message_id}" + (f".{extension}" if extension else ""))
+
+
+def image_type(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+class DiskCache:
+    def __init__(self, root: Path, budget: int):
+        self.root = root
+        self.budget = budget
+        self.lock = asyncio.Lock()
+        self.entries: OrderedDict[Path, int] = OrderedDict()
+        self.size = 0
+        existing = []
+        for bucket in ("thumbnails", "chunks"):
+            for path in (root / bucket).iterdir():
+                if path.is_file() and not path.is_symlink():
+                    if path.suffix == ".tmp":
+                        path.unlink(missing_ok=True)
+                    else:
+                        status = path.stat()
+                        existing.append((status.st_mtime, path, status.st_size))
+        for _, path, size in sorted(existing):
+            self.entries[path] = size
+            self.size += size
+        self.trim()
+
+    def trim(self):
+        while self.entries and self.size > self.budget:
+            path, size = self.entries.popitem(last=False)
+            self.size -= size
+            path.unlink(missing_ok=True)
+
+    async def get(self, bucket: str, key: str) -> bytes | None:
+        path = self.root / bucket / key
+        async with self.lock:
+            if path not in self.entries:
+                return None
+            try:
+                data = path.read_bytes()
+                path.touch()
+            except FileNotFoundError:
+                self.size -= self.entries.pop(path)
+                return None
+            self.entries.move_to_end(path)
+            return data
+
+    async def put(self, bucket: str, key: str, data: bytes) -> None:
+        path = self.root / bucket / key
+        async with self.lock:
+            if len(data) > self.budget:
+                return
+            tmp = path.with_suffix(".tmp")
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            self.size -= self.entries.pop(path, 0)
+            self.entries[path] = len(data)
+            self.size += len(data)
+            self.trim()
+
+    async def configure(self, limit: int) -> None:
+        async with self.lock:
+            self.budget = limit
+            self.trim()
+
+    async def clear(self) -> None:
+        async with self.lock:
+            for path in self.entries:
+                path.unlink(missing_ok=True)
+            self.entries.clear()
+            self.size = 0
+
+
+async def owned_media(session, account_id: int, media_id: int) -> tuple[Media, Chat]:
+    result = (
+        await session.execute(
+            select(Media, Chat)
+            .join(Chat)
+            .where(
+                Media.id == media_id,
+                Media.account_id == account_id,
+                Media.is_deleted.is_(False),
+                Chat.account_id == account_id,
+                Chat.available.is_(True),
+            )
+        )
+    ).one_or_none()
+    if result is None:
+        raise HTTPException(404, "Медиафайл не найден.")
+    return result.Media, result.Chat
+
+
+class MediaFiles:
+    def __init__(self, cache: DiskCache, db: Database, telegram: Telegram):
+        self.cache = cache
+        self.db = db
+        self.telegram = telegram
+        self.transfers = asyncio.Semaphore(4)
+        self.key_locks = [asyncio.Lock() for _ in range(32)]
+
+    def check_account(self, account_id: int):
+        account, client = self.telegram.authorized()
+        if account.id != account_id:
+            raise HTTPException(409, "Аккаунт сменился.")
+        return client
+
+    async def live(self, item: Media, chat: Chat):
+        if item.protected or chat.protected:
+            raise HTTPException(403, "В Telegram включена защита контента.")
+        if item.telegram_document_id is None:
+            raise HTTPException(404, "У сообщения нет доступного файла.")
+        client = self.check_account(item.account_id)
+        async with self.transfers:
+            message = await client.get_messages(chat.telegram_chat_id, ids=item.message_id)
+        if not message:
+            raise HTTPException(404, "Исходное сообщение недоступно.")
+        values = metadata(message, forum=chat.forum)
+        if (
+            getattr(message.chat, "noforwards", False)
+            or getattr(message, "noforwards", False)
+            or (values and values["protected"])
+        ):
+            raise HTTPException(403, "В Telegram включена защита контента.")
+        if not values or values.get("telegram_document_id") != item.telegram_document_id:
+            raise HTTPException(409, "Вложение изменилось. Синхронизируйте чат.")
+        return client, message
+
+    @staticmethod
+    def cache_key(item: Media) -> str:
+        return f"{item.account_id}-{item.id}-{item.telegram_document_id}"
+
+    async def avatar(self, chat: Chat) -> Response:
+        client = self.check_account(chat.account_id)
+        key = f"avatar-{chat.account_id}-{chat.id}.img"
+        async with self.key_locks[chat.id % len(self.key_locks)]:
+            data = await self.cache.get("thumbnails", key)
+            if data is None:
+                async with self.transfers:
+                    data = await client.download_profile_photo(chat.telegram_chat_id, file=bytes)
+                if data and image_type(data):
+                    await self.cache.put("thumbnails", key, data)
+        return self.image_response(data)
+
+    @staticmethod
+    def image_response(data: bytes | None) -> Response:
+        mime = image_type(data) if data else None
+        if not mime:
+            raise HTTPException(404, "Изображение предварительного просмотра недоступно.")
+        return Response(data, media_type=mime)
+
+    async def thumbnail(self, item: Media, chat: Chat) -> Response:
+        if not item.thumbnail_available:
+            raise HTTPException(404, "Миниатюра недоступна.")
+        client, message = await self.live(item, chat)
+        key = f"thumb-{self.cache_key(item)}.img"
+        async with self.key_locks[item.id % len(self.key_locks)]:
+            data = await self.cache.get("thumbnails", key)
+            if data is None:
+                for attempt in range(2):
+                    sizes = message.document.thumbs if message.document else message.photo.sizes
+                    visual = sorted(
+                        (
+                            size
+                            for size in (sizes or [])
+                            if isinstance(
+                                size,
+                                (
+                                    types.PhotoSize,
+                                    types.PhotoSizeProgressive,
+                                    types.PhotoCachedSize,
+                                ),
+                            )
+                        ),
+                        key=lambda size: size.w * size.h,
+                    )
+                    if message.photo and visual:
+                        visual.pop()
+                    smaller = [size for size in visual if max(size.w, size.h) <= 640]
+                    thumb = (
+                        smaller
+                        or visual[:1]
+                        or [s for s in (sizes or []) if isinstance(s, types.PhotoStrippedSize)]
+                        or [None]
+                    )[-1]
+                    if thumb is None or getattr(thumb, "size", 0) > 1024 * 1024:
+                        raise HTTPException(404, "Миниатюра недоступна.")
+                    try:
+                        async with self.transfers:
+                            data = await client.download_media(message, file=bytes, thumb=thumb)
+                        break
+                    except FILE_REFERENCE_ERRORS:
+                        if attempt:
+                            raise
+                        client, message = await self.live(item, chat)
+                if data and len(data) <= 1024 * 1024 and image_type(data):
+                    await self.cache.put("thumbnails", key, data)
+        return self.image_response(data)
+
+    async def block(
+        self, client, message, item: Media, chat: Chat, offset: int
+    ) -> tuple[bytes, object]:
+        key = f"file-{self.cache_key(item)}-{offset}.bin"
+        async with self.key_locks[hash(key) % len(self.key_locks)]:
+            cached = await self.cache.get("chunks", key)
+            if cached is not None:
+                return cached, message
+            for attempt in range(2):
+                try:
+                    # Telethon requires an aligned offset and a request size no larger than 512 KiB.
+                    async with self.transfers:
+                        async with client.iter_download(
+                            message.media,
+                            offset=offset,
+                            request_size=BLOCK,
+                            chunk_size=BLOCK,
+                            limit=1,
+                            file_size=item.file_size,
+                        ) as iterator:
+                            async for chunk in iterator:
+                                data = bytes(chunk)
+                                break
+                            else:
+                                data = None
+                    break
+                except FILE_REFERENCE_ERRORS:
+                    if attempt:
+                        raise
+                    client, message = await self.live(item, chat)
+            if data:
+                await self.cache.put("chunks", key, data)
+                return data, message
+            return b"", message
+
+    async def body(
+        self, client, message, item: Media, chat: Chat, start: int, end: int | None
+    ) -> AsyncIterator[bytes]:
+        offset = start // BLOCK * BLOCK
+        while end is None or offset <= end:
+            self.check_account(item.account_id)
+            data, message = await self.block(client, message, item, chat, offset)
+            if not data:
+                if end is None:
+                    return
+                raise HTTPException(502, "Telegram вернул неполный файл.")
+            left = max(0, start - offset)
+            right = min(len(data), end - offset + 1) if end is not None else len(data)
+            if right > left:
+                yield data[left:right]
+            if len(data) < BLOCK:
+                if end is not None and offset + len(data) <= end:
+                    raise HTTPException(502, "Telegram вернул неполный файл.")
+                return
+            offset += BLOCK
+
+    async def response(
+        self, item: Media, chat: Chat, requested: str | None, download: bool, head: bool
+    ):
+        client, message = await self.live(item, chat)
+        declared = item.mime_type
+        if declared in {None, "application/octet-stream"}:
+            declared = MIME_BY_EXTENSION.get(item.extension)
+        mime = declared if declared in SAFE_INLINE else "application/octet-stream"
+        disposition = "attachment" if download or mime == "application/octet-stream" else "inline"
+        name = quote(content_name(item.file_name, item), safe="")
+        headers = {"Content-Disposition": f"{disposition}; filename*=UTF-8''{name}"}
+        start, end, status = 0, None, 200
+        if item.file_size is not None:
+            start, end, partial = read_range(requested, item.file_size)
+            status = 206 if partial else 200
+            headers["Accept-Ranges"] = "bytes"
+            headers["Content-Length"] = str(end - start + 1)
+            if partial:
+                headers["Content-Range"] = f"bytes {start}-{end}/{item.file_size}"
+        elif requested is not None:
+            raise HTTPException(416, "Размер файла неизвестен. Используйте скачивание.")
+        if head:
+            return Response(status_code=status, media_type=mime, headers=headers)
+
+        local = self.cache.root / "downloads" / self.cache_key(item)
+
+        async def local_body():
+            with local.open("rb") as file:
+                file.seek(start)
+                remaining = (end - start + 1) if end is not None else None
+                while remaining is None or remaining > 0:
+                    self.check_account(item.account_id)
+                    data = await asyncio.to_thread(
+                        file.read, BLOCK if remaining is None else min(BLOCK, remaining)
+                    )
+                    if not data:
+                        return
+                    yield data
+                    if remaining is not None:
+                        remaining -= len(data)
+
+        use_local = (
+            item.local_file_path
+            and local.is_file()
+            and (item.file_size is None or local.stat().st_size == item.file_size)
+        )
+        body = local_body() if use_local else self.body(client, message, item, chat, start, end)
+        leading = await anext(body, None)
+
+        async def output():
+            try:
+                if leading is not None:
+                    yield leading
+                async for chunk in body:
+                    yield chunk
+            finally:
+                await body.aclose()
+
+        return StreamingResponse(output(), status_code=status, media_type=mime, headers=headers)
+
+    async def save(self, item: Media, chat: Chat) -> None:
+        client, message = await self.live(item, chat)
+        key = self.cache_key(item)
+        target = self.cache.root / "downloads" / key
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+            temp_path = Path(temporary.name)
+        try:
+            with temp_path.open("wb") as output:
+                end = item.file_size - 1 if item.file_size is not None else None
+                async for chunk in self.body(client, message, item, chat, 0, end):
+                    output.write(chunk)
+            self.check_account(item.account_id)
+            async with self.db.sessions.begin() as session:
+                result = await session.execute(
+                    update(Media)
+                    .where(
+                        Media.id == item.id,
+                        Media.is_deleted.is_(False),
+                        Media.telegram_document_id == item.telegram_document_id,
+                    )
+                    .values(local_file_path=key)
+                )
+                if result.rowcount != 1:
+                    raise HTTPException(409, "Вложение изменилось. Повторите запрос.")
+                temp_path.replace(target)
+        finally:
+            temp_path.unlink(missing_ok=True)

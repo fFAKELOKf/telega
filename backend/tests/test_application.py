@@ -1,0 +1,533 @@
+import asyncio
+import csv
+import io
+import json
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from openpyxl import load_workbook
+from pydantic import SecretStr
+from sqlalchemy import select
+from telethon import errors, types
+
+from app.config import Config
+from app.db import Account, Chat, Media
+from app.files import BLOCK, DiskCache, read_range
+from app.indexing import PAGE
+from app.main import create_app
+from app.metadata import iso_date, metadata
+
+from .fake_telegram import BYTES, CHANNEL_ID, DATE, JPEG, FakeTelegram, empty_message, message
+
+HEADERS = {"X-TMB-Request": "1"}
+BASE = "http://127.0.0.1:4173"
+LOGIN = {"phone": "+10000000000", "api_id": 12, "api_hash": "a" * 32}
+
+
+@asynccontextmanager
+async def running(config, telegram):
+    app = create_app(config, lambda path, *args, **kwargs: make_client(telegram, path))
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            assert (await client.get("/api/local")).status_code == 200
+            client.headers.update(HEADERS)
+            yield client, app
+
+
+def make_client(fake, path):
+    from pathlib import Path
+
+    fake.path = Path(path)
+    return fake
+
+
+async def login(client):
+    sent = await client.post("/api/auth/send-code", json=LOGIN)
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["state"] == "code"
+    result = await client.post("/api/auth/verify-code", json={"code": "12345"})
+    assert result.status_code == 200, result.text
+    return result.json()
+
+
+async def select_chat(client, name="Общий архив"):
+    result = await client.post("/api/chats/refresh")
+    assert result.status_code == 200, result.text
+    return next(
+        item for item in (await client.get("/api/chats")).json()["items"] if item["title"] == name
+    )
+
+
+async def wait_for_job(client, job_id, status="done"):
+    for _ in range(150):
+        response = await client.get(f"/api/indexing/{job_id}/status")
+        result = response.json()
+        if result["status"] == status:
+            return result
+        assert result["status"] != "error" or status == "error", result
+        await asyncio.sleep(0.025)
+    pytest.fail(f"Job did not reach {status}: {result}")
+
+
+async def index(client, chat, mode="full", **options):
+    response = await client.post(f"/api/chats/{chat}/index", json={"mode": mode, **options})
+    assert response.status_code == 200, response.text
+    return await wait_for_job(client, response.json()["id"])
+
+
+@pytest.fixture
+async def app_context(tmp_path):
+    async with running(Config(data_dir=tmp_path), FakeTelegram()) as context:
+        yield context
+
+
+@pytest.fixture
+async def indexed(app_context):
+    client, app = app_context
+    await login(client)
+    chat = await select_chat(client)
+    job = await index(client, chat["id"])
+    assert job["processed_messages"] == 6
+    assert job["discovered_media"] == 5
+    return client, app, chat["id"]
+
+
+async def test_bootstrap_same_origin_and_csrf(app_context):
+    client, _ = app_context
+    assert (await client.get("/api/health")).json() == {"status": "ok"}
+    assert (await client.get("/api/chats")).status_code == 401
+    assert (await client.get("/api/local", headers={"Host": "example.net"})).status_code == 400
+    assert (
+        await client.get("/api/local", headers={"Sec-Fetch-Site": "same-site"})
+    ).status_code == 403
+    assert (
+        await client.post(
+            "/api/auth/send-code", headers={"Origin": "http://localhost:4173"}, json=LOGIN
+        )
+    ).status_code == 403
+    assert (
+        await client.post("/api/auth/send-code", headers={"X-TMB-Request": "0"}, json=LOGIN)
+    ).status_code == 403
+    page = await client.get("/api/auth/status")
+    assert page.headers["cache-control"] == "no-store"
+    assert page.headers["x-content-type-options"] == "nosniff"
+    invalid = await client.post("/api/auth/send-code", json={**LOGIN, "api_hash": "secret" * 20})
+    assert invalid.status_code == 422
+    assert "secret" not in invalid.text
+
+
+async def test_auth_code_2fa_restart_logout(tmp_path):
+    config = Config(data_dir=tmp_path)
+    fake = FakeTelegram()
+    fake.two_factor = True
+    async with running(config, fake) as (client, app):
+        result = await client.post("/api/auth/send-code", json=LOGIN)
+        assert result.status_code == 200
+        assert "never-in-api" not in result.text and LOGIN["api_hash"] not in result.text
+        assert (
+            await client.post("/api/auth/verify-code", json={"code": "wrong"})
+        ).status_code == 400
+        fake.sign_error = errors.PhoneCodeExpiredError(None)
+        expired = await client.post("/api/auth/verify-code", json={"code": "12345"})
+        assert "истёк" in expired.json()["detail"]
+        fake.sign_error = None
+        verified = await client.post("/api/auth/verify-code", json={"code": "12345"})
+        assert verified.json()["state"] == "password"
+        assert (
+            await client.post("/api/auth/verify-password", json={"password": "wrong"})
+        ).status_code == 400
+        signed = await client.post("/api/auth/verify-password", json={"password": "valid-password"})
+        assert signed.json()["account"]["username"] == "anna"
+        state = app.state.telegram
+        assert "valid-password" not in state.credentials_file.read_text()
+        assert state.session_path.exists()
+
+    async with running(config, FakeTelegram()) as (client, app):
+        restored = await client.get("/api/auth/status")
+        assert restored.json()["state"] == "authorized"
+        assert app.state.telegram.client.catchups == 1
+        assert (await client.post("/api/auth/logout")).status_code == 200
+        assert not app.state.telegram.session_path.exists()
+        assert (await client.get("/api/chats")).status_code == 401
+
+
+async def test_environment_credentials(tmp_path):
+    config = Config(data_dir=tmp_path, api_id=12, api_hash=SecretStr("b" * 32))
+    async with running(config, FakeTelegram()) as (client, app):
+        assert (await client.get("/api/auth/status")).json()["configured"] is True
+        assert (
+            await client.post("/api/auth/send-code", json={"phone": LOGIN["phone"]})
+        ).status_code == 200
+        assert (
+            await client.post("/api/auth/verify-code", json={"code": "12345"})
+        ).status_code == 200
+        assert not app.state.telegram.credentials_file.exists()
+
+
+async def test_chat_fetch_search_archive_and_network(app_context):
+    client, app = app_context
+    await login(client)
+    picked = await select_chat(client)
+    assert picked["chat_type"] == "channel"
+    response = await client.get("/api/chats", params={"archived": True, "q": "ДОКУМЕНТЫ"})
+    archived = response.json()["items"]
+    assert archived[0]["forum"] and archived[0]["chat_type"] == "supergroup"
+    assert (await client.get(f"/api/chats/{picked['id']}/avatar")).content == JPEG
+    assert (
+        await client.patch(f"/api/chats/{picked['id']}", json={"favorite": True})
+    ).status_code == 200
+    assert (await client.get("/api/chats?favorite=true")).json()["items"][0]["favorite"]
+    fake = app.state.telegram.client
+    fake.dialog_error = ConnectionError()
+    assert (await client.post("/api/chats/refresh")).status_code == 503
+    fake.dialog_error = errors.FloodWaitError(None, 19)
+    response = await client.post("/api/chats/refresh")
+    assert response.status_code == 429 and response.headers["retry-after"] == "19"
+    assert (await client.get("/api/chats")).json()["items"]
+
+
+@pytest.mark.parametrize(
+    ("mime", "name", "attributes", "kind"),
+    [
+        (
+            "video/mp4",
+            "video.mp4",
+            [types.DocumentAttributeVideo(5.5, 720, 1280, round_message=True)],
+            "round_video",
+        ),
+        ("application/octet-stream", "clip.MKV", [], "video"),
+        ("audio/ogg", "audio.ogg", [types.DocumentAttributeAudio(12, voice=True)], "voice"),
+        ("audio/mpeg", "audio.mp3", [types.DocumentAttributeAudio(12)], "audio"),
+        ("video/mp4", "animation.mp4", [types.DocumentAttributeAnimated()], "animation"),
+        ("image/gif", "animation.gif", [], "animation"),
+        ("application/pdf", "paper.PDF", [], "pdf"),
+        ("application/octet-stream", "archive.7z", [], "archive"),
+        ("application/octet-stream", "other.bin", [], "document"),
+        ("image/png", "still.png", [types.DocumentAttributeImageSize(1920, 1080)], "photo"),
+        (
+            "image/webp",
+            "sticker.webp",
+            [types.DocumentAttributeSticker("", types.InputStickerSetEmpty())],
+            "sticker",
+        ),
+    ],
+)
+def test_metadata_types(mime, name, attributes, kind):
+    item = metadata(message(file_name=name, mime=mime, attrs=attributes))
+    assert item["media_type"] == kind
+    assert item["file_name"] == name
+    assert item["file_size"] == len(BYTES)
+    assert item["caption"] == item["message_text"] == "Летний сюжет"
+    assert item["message_date"].endswith("+00:00")
+    if not attributes:
+        assert item["duration"] is None
+    assert metadata(empty_message(3)) is None
+
+
+def test_metadata_photo_and_topics():
+    msg = message()
+    msg.media = types.MessageMediaPhoto(
+        photo=types.Photo(
+            1,
+            2,
+            b"",
+            DATE,
+            [types.PhotoSize("m", 320, 180, 50), types.PhotoSize("x", 1280, 720, 100)],
+            1,
+        )
+    )
+    msg.reply_to = SimpleNamespace(forum_topic=True, reply_to_top_id=44, reply_to_msg_id=50)
+    data = metadata(msg, forum=True)
+    assert (data["width"], data["height"], data["file_size"], data["topic_id"]) == (
+        1280,
+        720,
+        100,
+        44,
+    )
+    assert data["thumbnail_available"]
+
+
+async def test_combined_filters_null_order_and_pagination(indexed):
+    client, app, chat = indexed
+    route = f"/api/chats/{chat}/media"
+    response = await client.get(route, params={"sort": "duration", "order": "asc", "limit": 2})
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert [item["duration"] for item in page["items"]] == [35, 620]
+    assert page["next_offset"] == 2 and page["total"] == 5
+    page2 = (
+        await client.get(route, params={"sort": "duration", "order": "asc", "offset": 2})
+    ).json()
+    assert page2["items"][-1]["duration"] is None
+    assert page2["next_offset"] is None
+    q = {
+        "media_type": "video",
+        "min_duration": 600,
+        "q": "летний",
+        "sender": "МАРИНА",
+        "resolution": 1080,
+    }
+    filtered = (await client.get(route, params=q)).json()
+    assert {item["message_id"] for item in filtered["items"]} == {7, 8}
+    assert (
+        await client.get(
+            route, params={"resolution": 720, "orientation": "portrait", "aspect": "9:16"}
+        )
+    ).json()["total"] == 1
+    assert (await client.get(route, params={"sort": "untrusted"})).status_code == 422
+    assert (await client.get(route, params={"min_size": 10, "max_size": 1})).status_code == 422
+    assert app.state.db.fts
+    app.state.db.fts = False
+    assert (await client.get(route, params=q)).json()["total"] == 2
+
+
+async def test_incremental_edit_delete_and_no_duplicates(indexed):
+    client, app, chat = indexed
+    fake = app.state.telegram.client
+    route = f"/api/chats/{chat}/media"
+    assert (await client.get(route)).json()["total"] == 5
+    fake.append(message(10, file_name="Новый файл.mp4"))
+    completed = await index(client, chat, mode="incremental")
+    assert completed["processed_messages"] == 1
+    assert (await index(client, chat, mode="incremental"))["processed_messages"] == 0
+    await app.state.indexer.on_message(
+        SimpleNamespace(chat_id=CHANNEL_ID, message=message(7, body="Исправление"))
+    )
+    await app.state.indexer.on_delete(SimpleNamespace(chat_id=CHANNEL_ID, deleted_ids=[6]))
+    assert (await client.get(route, params={"q": "исправление"})).json()["total"] == 1
+    assert (await client.get(route)).json()["total"] == 5
+    fake.history[CHANNEL_ID] = [item for item in fake.history[CHANNEL_ID] if item.id not in (6, 9)]
+    await index(client, chat)
+    assert (await client.get(route)).json()["total"] == 4
+    read = (await client.get(f"/api/chats/{chat}")).json()
+    assert read["media_count"] == 4 and read["history_complete"]
+
+
+async def test_partial_period_and_limit(app_context):
+    client, _ = app_context
+    await login(client)
+    chat = (await select_chat(client))["id"]
+    assert (await index(client, chat, mode="latest", limit=2))["processed_messages"] == 2
+    partial = (await client.get(f"/api/chats/{chat}/stats")).json()
+    assert not partial["complete"]
+    selected = await index(
+        client,
+        chat,
+        mode="period",
+        since=iso_date(DATE + timedelta(minutes=5)),
+        until=iso_date(DATE + timedelta(minutes=7)),
+    )
+    assert selected["processed_messages"] == 2
+    assert (await client.get(f"/api/chats/{chat}/media")).json()["total"] == 4
+
+
+async def test_pause_resume_restart_and_floodwait(tmp_path):
+    cfg = Config(data_dir=tmp_path)
+    fake = FakeTelegram()
+    fake.history[CHANNEL_ID] = [empty_message(i) for i in range(PAGE + 4, 0, -1)]
+    fake.stop_at = 4
+    fake.release = asyncio.Event()
+    async with running(cfg, fake) as (client, app):
+        await login(client)
+        chat = (await select_chat(client))["id"]
+        request = await client.post(f"/api/chats/{chat}/index", json={"mode": "full"})
+        job_id = request.json()["id"]
+        await asyncio.wait_for(fake.started.wait(), 3)
+        response = await client.post(f"/api/indexing/{job_id}/pause")
+        assert (
+            response.json()["status"] == "paused" and response.json()["processed_messages"] == PAGE
+        )
+        fake.started.clear()
+        assert (await client.post(f"/api/indexing/{job_id}/resume")).json()["status"] == "queued"
+        await asyncio.wait_for(fake.started.wait(), 3)
+    restored = FakeTelegram()
+    restored.history[CHANNEL_ID] = fake.history[CHANNEL_ID]
+    restored.scan_error = errors.FloodWaitError(None, 1)
+    async with running(cfg, restored) as (client, _):
+        assert (await client.get("/api/auth/status")).json()["state"] == "authorized"
+        wait = await wait_for_job(client, job_id, "waiting")
+        assert wait["retry_at"] is not None
+        result = await wait_for_job(client, job_id)
+        assert result["processed_messages"] == PAGE + 4
+        assert [call[1] for call in restored.calls if call[0] == "scan"] == [5, 5]
+
+
+@pytest.mark.parametrize(
+    ("header", "size", "expected"),
+    [
+        (None, 50, (0, 49, False)),
+        ("bytes=5-9", 50, (5, 9, True)),
+        ("bytes=10-", 50, (10, 49, True)),
+        ("bytes=-6", 50, (44, 49, True)),
+        ("bytes=0-51", 50, (0, 49, True)),
+        ("bytes=-200", 50, (0, 49, True)),
+    ],
+)
+def test_range_parser(header, size, expected):
+    assert read_range(header, size) == expected
+
+
+async def test_stream_seek_cache_refresh_and_protected(indexed):
+    client, app, chat = indexed
+    items = (await client.get(f"/api/chats/{chat}/media")).json()["items"]
+    item = next(item for item in items if item["message_id"] == 7)
+    protected = next(item for item in items if item["protected"])
+    assert (await client.get(f"/api/media/{protected['id']}/stream")).status_code == 403
+    original = f"/api/media/{item['id']}"
+    fake = app.state.telegram.client
+    thumb = await client.get(f"{original}/thumbnail")
+    assert thumb.content == JPEG
+    assert (await client.get(f"{original}/thumbnail")).content == JPEG
+    assert fake.thumbnails == 1
+    fake.file_error = errors.FileReferenceExpiredError(None)
+    start, end = BLOCK - 20, BLOCK + 15
+    response = await client.get(f"{original}/stream", headers={"Range": f"bytes={start}-{end}"})
+    assert response.status_code == 206, response.text
+    assert response.headers["content-range"] == f"bytes {start}-{end}/{len(BYTES)}"
+    assert response.headers["content-length"] == str(end - start + 1)
+    assert response.content == BYTES[start : end + 1]
+    assert fake.offsets == [0, 0, BLOCK]
+    suffix = await client.get(f"{original}/stream", headers={"Range": "bytes=-16"})
+    assert suffix.content == BYTES[-16:]
+    assert fake.offsets == [0, 0, BLOCK]
+    not_satisfiable = await client.get(f"{original}/stream", headers={"Range": "bytes=1-2,3-4"})
+    assert not_satisfiable.status_code == 416
+    assert not_satisfiable.headers["content-range"] == f"bytes */{len(BYTES)}"
+    head = await client.head(f"{original}/stream", headers={"Range": "bytes=1-2"})
+    assert head.status_code == 206 and not head.content
+    assert (await client.post(f"{original}/save")).status_code == 200
+    assert (await client.get(f"{original}")).json()["local"]
+    assert (await client.get(f"/api/chats/{chat}/media?local=true")).json()["total"] == 1
+    assert (await client.post("/api/cache/clear")).json()["cache_bytes"] == 0
+    download = await client.get(f"{original}/download")
+    assert download.content == BYTES and download.headers["content-disposition"].startswith(
+        "attachment"
+    )
+    assert (
+        await client.get(f"{original}/download", headers={"Range": "bytes=3-7"})
+    ).content == BYTES[3:8]
+    assert fake.offsets == [0, 0, BLOCK]
+
+
+async def test_accounts_are_isolated_and_unavailable_chat(indexed):
+    client, app, chat_id = indexed
+    db = app.state.db
+    account_id = app.state.telegram.account.id
+    async with db.sessions.begin() as session:
+        account = Account(telegram_user_id=102)
+        session.add(account)
+        await session.flush()
+        chat = Chat(
+            account_id=account.id, telegram_chat_id=77, title="Другой аккаунт", chat_type="private"
+        )
+        session.add(chat)
+        await session.flush()
+        item = Media(
+            account_id=account.id,
+            chat_id=chat.id,
+            message_id=1,
+            media_type="video",
+            message_date=iso_date(DATE),
+            telegram_document_id=9,
+        )
+        session.add(item)
+        await session.flush()
+    assert (await client.get(f"/api/chats/{chat.id}/media")).status_code == 404
+    assert (await client.get(f"/api/media/{item.id}")).status_code == 404
+    for suffix in ("thumbnail", "stream", "download", "message-link"):
+        assert (await client.get(f"/api/media/{item.id}/{suffix}")).status_code == 404
+    async with db.sessions.begin() as session:
+        target = await session.scalar(
+            select(Chat).where(Chat.id == chat_id, Chat.account_id == account_id)
+        )
+        target.available = False
+    assert (await client.get(f"/api/chats/{chat_id}")).status_code == 404
+    assert (await client.get("/api/stats")).json()["total"] == 0
+
+
+async def test_export_stats_presets_and_terminal_event(indexed):
+    client, _, chat = indexed
+    route = f"/api/chats/{chat}"
+    response = await client.get(f"{route}/export", params={"format": "json", "media_type": "video"})
+    assert response.status_code == 200
+    assert len(response.json()) == 4 and response.json()[0]["message_link"].startswith(
+        "https://t.me/"
+    )
+    assert next(row for row in response.json() if row["message_id"] == 8)["caption"] is None
+    assert response.json()[0]["message_link"] == "https://t.me/c/303/8"
+    csv_output = await client.get(f"{route}/export?format=csv&media_type=pdf")
+    rows = list(csv.DictReader(io.StringIO(csv_output.content.decode("utf-8-sig"))))
+    assert rows[0]["file_name"] == "'=1+1.pdf"
+    excel = await client.get(f"{route}/export?format=xlsx&media_type=pdf")
+    assert excel.status_code == 200, excel.text
+    workbook = load_workbook(io.BytesIO(excel.content), read_only=True)
+    assert list(workbook.active.values)[1][3] == "'=1+1.pdf"
+    workbook.close()
+    stats = (await client.get(f"{route}/stats")).json()
+    assert stats["total"] == 5 and stats["longest"]["value"] == 620 and stats["complete"]
+    stored = await client.post(
+        "/api/presets", json={"name": "Длинные", "filters": {"min_duration": 600}}
+    )
+    assert stored.status_code == 200
+    assert (await client.get("/api/presets")).json()[0]["filters_json"]["min_duration"] == 600
+    assert (await client.delete(f"/api/presets/{stored.json()['id']}")).status_code == 200
+    job = (await client.get(route)).json()["job"]
+    events = await client.get(f"/api/indexing/{job['id']}/events")
+    data = json.loads(events.text.splitlines()[0][6:])
+    assert data["status"] == "done" and events.headers["content-type"].startswith(
+        "text/event-stream"
+    )
+
+
+async def test_cache_lru(tmp_path):
+    config = Config(data_dir=tmp_path)
+    config.prepare()
+    cache = DiskCache(tmp_path, 6)
+    await cache.put("thumbnails", "one", b"123")
+    await cache.put("chunks", "two", b"456")
+    assert await cache.get("thumbnails", "one") == b"123"
+    await cache.put("chunks", "three", b"789")
+    assert await cache.get("chunks", "two") is None
+    assert DiskCache(tmp_path, 6).size == 6
+    await cache.configure(0)
+    assert cache.size == 0 and await cache.get("thumbnails", "one") is None
+
+
+async def test_forum_topics_and_chat_scoping(app_context):
+    client, _ = app_context
+    await login(client)
+    forum = await select_chat(client, "Документы проекта")
+    reply = await client.get(f"/api/chats/{forum['id']}/topics", params={"q": "Рел"})
+    assert reply.status_code == 200, reply.text
+    assert reply.json() == {"items": [{"id": 16, "title": "Релизы"}], "next": None}
+
+
+async def test_revoked_session_blocks_access(indexed):
+    client, app, chat = indexed
+    fake = app.state.telegram.client
+    fake.dialog_error = errors.SessionRevokedError(None)
+    reply = await client.post("/api/chats/refresh")
+    assert reply.status_code == 401
+    assert (await client.get(f"/api/chats/{chat}/media")).status_code == 401
+    assert not app.state.telegram.session_path.exists()
+
+
+async def test_cancel_running_index_does_not_complete(app_context):
+    client, app = app_context
+    await login(client)
+    chat = await select_chat(client)
+    fake = app.state.telegram.client
+    fake.stop_at = 9
+    fake.release = asyncio.Event()
+    started = await client.post(f"/api/chats/{chat['id']}/index", json={})
+    job_id = started.json()["id"]
+    await asyncio.wait_for(fake.started.wait(), timeout=3)
+    response = await client.post(f"/api/indexing/{job_id}/cancel")
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelled" and response.json()["processed_messages"] == 0
+    assert (await client.post(f"/api/indexing/{job_id}/resume")).status_code == 409
+    assert (await client.get(f"/api/chats/{chat['id']}")).json()["history_complete"] is False

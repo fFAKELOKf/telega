@@ -14,7 +14,7 @@ from sqlalchemy import select
 from telethon import errors, types
 
 from app.config import Config
-from app.db import Account, Chat, Media
+from app.db import Account, Chat, LocalAnalysis, Media, PreviewAnalysis
 from app.files import BLOCK, DiskCache, read_range, select_thumbnail
 from app.indexing import PAGE
 from app.main import create_app
@@ -281,6 +281,7 @@ async def test_combined_filters_null_order_and_pagination(indexed):
     assert (await client.get(route, params={"sort": "untrusted"})).status_code == 422
     assert (await client.get(route, params={"min_size": 10, "max_size": 1})).status_code == 422
     assert app.state.db.fts
+    app.state.catalog_cache.clear()
     app.state.db.fts = False
     assert (await client.get(route, params=q)).json()["total"] == 2
 
@@ -947,3 +948,99 @@ async def test_global_indexing_controls_persist_pause_and_stop(tmp_path):
         }
         async with app.state.db.sessions() as session:
             assert (await session.get(Job, foreign_job_id)).status == "queued"
+
+
+async def test_catalog_cache_reuses_pages_and_invalidates_relevant_changes(indexed, monkeypatch):
+    client, app, chat_id = indexed
+    from app import catalog
+
+    original = catalog.page_media
+    calls = []
+
+    async def counted(*args, **kwargs):
+        calls.append(True)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(catalog, "page_media", counted)
+    first, repeated = await asyncio.gather(
+        client.get("/api/media?limit=2"), client.get("/api/media?limit=2")
+    )
+    assert first.json() == repeated.json() and len(calls) == 1
+    assert first.headers["cache-control"] == "no-store"
+    assert (await client.get(f"/api/chats/{chat_id}/media?limit=2")).status_code == 200
+    assert (await client.get("/api/media?limit=2&offset=2")).status_code == 200
+    assert len(calls) == 3
+    assert (await client.post("/api/chats/refresh")).status_code == 200
+    assert (await client.get("/api/media?limit=2")).json() == first.json()
+    assert len(calls) == 3
+
+    db = app.state.db
+    async with db.sessions.begin() as session:
+        chat = await session.get(Chat, chat_id)
+        chat.media_count += 1
+        seed = await session.scalar(
+            select(Media).where(
+                Media.chat_id == chat_id,
+                Media.message_id == 7,
+            )
+        )
+        near = await session.scalar(
+            select(Media).where(
+                Media.chat_id == chat_id,
+                Media.message_id == 6,
+            )
+        )
+    assert (await client.get("/api/media?limit=2")).json() == first.json() and len(calls) == 3
+
+    async with db.sessions.begin() as session:
+        chat = await session.get(Chat, chat_id)
+        chat.title = "Переименован"
+        target = await session.get(Media, seed.id)
+        target.local_file_path = "fixture"
+    updated = (await client.get("/api/media?limit=2")).json()
+    assert updated["items"][0]["chat_title"] == "Переименован" and len(calls) == 4
+
+    route = "/api/media?q=uniqueocr"
+    assert (await client.get(route)).json()["total"] == 0
+    async with db.sessions.begin() as session:
+        session.add(
+            LocalAnalysis(
+                media_id=seed.id,
+                file_key="fixture",
+                kind="photo",
+                recognized_text="uniqueocr",
+            )
+        )
+    assert (await client.get(route)).json()["total"] == 1
+    assert (await client.get("/api/media?limit=2")).json() == updated and len(calls) == 6
+
+    async with db.sessions.begin() as session:
+        session.add_all(
+            PreviewAnalysis(
+                media_id=item.id,
+                file_id=item.telegram_document_id,
+                kind="video",
+                fingerprint=json.dumps(["0" * 32]),
+            )
+            for item in (seed, near)
+        )
+    route = f"/api/media?similar_to={seed.id}"
+    assert (await client.get(route)).json()["total"] == 1
+    async with db.sessions.begin() as session:
+        preview = await session.get(PreviewAnalysis, near.id)
+        preview.fingerprint = json.dumps(["f" * 32])
+    assert (await client.get(route)).json()["total"] == 0
+    assert (await client.get("/api/media?limit=2")).json() == updated and len(calls) == 8
+
+    async with db.sessions.begin() as session:
+        chat = await session.get(Chat, chat_id)
+        chat.available = False
+    assert (await client.get("/api/media?limit=2")).json()["total"] == 0
+    assert (await client.get(f"/api/chats/{chat_id}/media?limit=2")).status_code == 404
+    assert len(calls) == 9
+    assert (await client.post("/api/cache/clear")).status_code == 200
+    assert not app.state.catalog_cache.entries
+    await client.get("/api/media?limit=2")
+    assert app.state.catalog_cache.entries
+    assert (await client.post("/api/auth/logout")).status_code == 200
+    assert not app.state.catalog_cache.entries

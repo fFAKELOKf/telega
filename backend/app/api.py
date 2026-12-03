@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
-from starlette.responses import StreamingResponse
+from starlette.responses import Response, StreamingResponse
 
 from . import catalog
 from .chats import message_link, owned_chat
@@ -100,6 +100,7 @@ async def logout(request: Request):
     await request.app.state.preview_queue.stop()
     await request.app.state.indexer.stop()
     await request.app.state.telegram.logout()
+    request.app.state.catalog_cache.clear()
     return {"ok": True}
 
 
@@ -203,13 +204,15 @@ async def list_media(
     db = request.app.state.db
     async with db.sessions() as session:
         chat = await owned_chat(session, account.id, chat_id)
-    return await catalog.page_media(db, account.id, filters, chat)
+    payload = await request.app.state.catalog_cache.page(account.id, filters, chat)
+    return Response(payload, media_type="application/json")
 
 
 @api.get("/media")
 async def library_media(request: Request, filters: Annotated[catalog.LibraryFilters, Query()]):
     account = authorized(request)
-    return await catalog.page_media(request.app.state.db, account.id, filters)
+    payload = await request.app.state.catalog_cache.page(account.id, filters)
+    return Response(payload, media_type="application/json")
 
 
 async def media_record(request: Request, media_id: int) -> tuple[Media, Chat]:
@@ -458,6 +461,7 @@ async def update_settings(request: Request, payload: SettingsPatch):
 @api.post("/cache/clear")
 async def clear_cache(request: Request):
     await request.app.state.cache.clear()
+    request.app.state.catalog_cache.clear()
     return await settings(request)
 
 

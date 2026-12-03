@@ -195,6 +195,17 @@ class Job(Base):
     error_message: Mapped[str | None]
 
 
+class CatalogRevision(Base):
+    __tablename__ = "catalog_revisions"
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    revision: Mapped[int]
+
+
 class Setting(Base):
     __tablename__ = "settings"
 

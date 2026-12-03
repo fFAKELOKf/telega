@@ -1,5 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
+from itertools import batched
 
 from fastapi import HTTPException
 from sqlalchemy import select, update
@@ -63,9 +64,17 @@ class Chats:
             if self.telegram.authorized()[0].id != account.id:
                 raise HTTPException(409, "Аккаунт сменился.")
             async with self.db.sessions.begin() as session:
-                await session.execute(
-                    update(Chat).where(Chat.account_id == account.id).values(available=False)
+                present = {values["telegram_chat_id"] for values in dialogs}
+                known = await session.execute(
+                    select(Chat.id, Chat.telegram_chat_id).where(
+                        Chat.account_id == account.id, Chat.available.is_(True)
+                    )
                 )
+                missing = (row.id for row in known if row.telegram_chat_id not in present)
+                for ids in batched(missing, 500):
+                    await session.execute(
+                        update(Chat).where(Chat.id.in_(ids)).values(available=False)
+                    )
                 for values in dialogs:
                     query = insert(Chat).values(**values)
                     await session.execute(

@@ -11,6 +11,7 @@ from starlette.staticfiles import StaticFiles
 from telethon import errors
 
 from .api import api
+from .catalog_cache import CatalogCache
 from .chats import Chats
 from .config import Config
 from .db import Database, Setting
@@ -44,6 +45,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         app.state.config = config
         app.state.db = db
         await db.migrate()
+        app.state.catalog_cache = CatalogCache(db)
         async with db.sessions() as session:
             saved = await session.get(Setting, "cache")
         cache_mb = saved.value["cache_mb"] if saved else config.cache_mb
@@ -156,6 +158,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
             await app.state.indexer.stop()
             async with app.state.telegram.lock:
                 await app.state.telegram.invalidate()
+            app.state.catalog_cache.clear()
             status = 401
         elif isinstance(error, errors.FloodWaitError):
             return JSONResponse(

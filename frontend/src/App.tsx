@@ -939,7 +939,7 @@ function Workspace({
                   <label>
                     <span className="sr-only">Сортировка</span>
                     <select
-                      value={filters.sort ?? "date"}
+                      value={filters.sort ?? "duration"}
                       onChange={(e) =>
                         apply({ ...filters, sort: e.target.value })
                       }

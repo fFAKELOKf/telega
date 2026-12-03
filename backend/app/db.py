@@ -10,7 +10,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
     event,
+    literal_column,
     text,
 )
 from sqlalchemy.engine import URL
@@ -76,13 +78,8 @@ class Media(Base):
         Index("ix_media_chat_size", "chat_id", "is_deleted", "file_size", "id"),
         Index("ix_media_chat_type", "chat_id", "is_deleted", "media_type", "id"),
         Index("ix_media_account_message", "account_id", "message_id"),
-        Index(
-            "ix_media_account_attachment",
-            "account_id",
-            "is_deleted",
-            "telegram_document_id",
-            "chat_id",
-        ),
+        Index("ix_media_account_duration", "account_id", "is_deleted", "duration", "id", "chat_id"),
+        Index("ix_media_account_date", "account_id", "is_deleted", "message_date", "id", "chat_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -113,6 +110,30 @@ class Media(Base):
     updated_at: Mapped[str] = mapped_column(default=now, onupdate=now)
     last_seen_job_id: Mapped[int | None]
     is_deleted: Mapped[bool] = mapped_column(default=False)
+
+
+def attachment_kind(media):
+    # Native Telegram photos have JPG as the extension and lack a document filename.
+    # SQLite can match the expression index only when the discriminator uses SQL literals.
+    return case(
+        (
+            (media.media_type == literal_column("'photo'"))
+            & media.file_name.is_(None)
+            & (media.extension == literal_column("'jpg'")),
+            literal_column("1"),
+        ),
+        else_=literal_column("0"),
+    )
+
+
+Index(
+    "ix_media_account_attachment",
+    Media.account_id,
+    Media.is_deleted,
+    Media.telegram_document_id,
+    attachment_kind(Media),
+    Media.chat_id,
+)
 
 
 class LocalAnalysis(Base):

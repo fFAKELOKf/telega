@@ -452,7 +452,9 @@ async def test_accounts_are_isolated_and_unavailable_chat(indexed):
 async def test_export_stats_presets_and_terminal_event(indexed):
     client, _, chat = indexed
     route = f"/api/chats/{chat}"
-    response = await client.get(f"{route}/export", params={"format": "json", "media_type": "video"})
+    response = await client.get(
+        f"{route}/export", params={"format": "json", "media_type": "video", "sort": "date"}
+    )
     assert response.status_code == 200
     assert len(response.json()) == 4 and response.json()[0]["message_link"].startswith(
         "https://t.me/"
@@ -614,6 +616,10 @@ async def test_library_search_and_duplicate_visibility(indexed):
     assert filtered["total"] == 1 and filtered["items"][0]["duplicate_count"] == 2
     assert filtered["items"][0]["message_id"] == 11
     unfiltered = (await client.get("/api/media")).json()
+    for page in (unfiltered, (await client.get(f"/api/chats/{chat_id}/media")).json()):
+        durations = [item["duration"] for item in page["items"]]
+        assert durations == sorted(durations, key=lambda value: (value is None, -(value or 0)))
+        assert durations[0] is not None and durations[-1] is None
     assert unfiltered["total"] == 9
     assert {item["message_id"] for item in unfiltered["items"]} == {5, 6, 7, 8, 9, 12, 14, 17, 18}
     assert (

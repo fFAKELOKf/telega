@@ -13,11 +13,12 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from openpyxl import Workbook
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import case, func, literal_column, or_, select, table
+from sqlalchemy import and_, case, func, literal_column, or_, select, table
+from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 
 from .chats import message_link
-from .db import Chat, Database, LocalAnalysis, Media, PreviewAnalysis, fields
+from .db import Chat, Database, LocalAnalysis, Media, PreviewAnalysis, attachment_kind, fields
 from .metadata import iso_date
 from .visual import HASH_BITS, SIMILAR_LIMIT
 
@@ -74,7 +75,7 @@ class Filters(BaseModel):
     has_caption: bool | None = None
     local: bool | None = None
     topic_id: int | None = Field(None, ge=1)
-    sort: Sort = "date"
+    sort: Sort = "duration"
     order: Literal["asc", "desc"] = "desc"
 
     @model_validator(mode="after")
@@ -111,49 +112,54 @@ def fold(column):
     return func.unicode_fold(column)
 
 
-def predicate(account_id: int, chat_id: int | None, filters: Filters, fts: bool):
-    parts = [Media.account_id == account_id, Media.is_deleted.is_(False)]
+def predicate(account_id: int, chat_id: int | None, filters: Filters, fts: bool, *, media=Media):
+    parts = [media.account_id == account_id, media.is_deleted.is_(False)]
     if chat_id is not None:
-        parts.append(Media.chat_id == chat_id)
+        parts.append(media.chat_id == chat_id)
     else:
         parts.append(
-            Media.chat_id.in_(
-                select(Chat.id).where(Chat.account_id == account_id, Chat.available.is_(True))
+            select(Chat.id)
+            .where(
+                Chat.id == media.chat_id,
+                Chat.account_id == account_id,
+                Chat.available.is_(True),
             )
+            .correlate(media)
+            .exists()
         )
     for column, value in (
-        (Media.media_type, filters.media_type),
-        (Media.extension, filters.extension),
-        (Media.mime_type, filters.mime_type),
-        (Media.sender_id, filters.sender_id),
-        (Media.width, filters.width),
-        (Media.height, filters.height),
-        (Media.topic_id, filters.topic_id),
+        (media.media_type, filters.media_type),
+        (media.extension, filters.extension),
+        (media.mime_type, filters.mime_type),
+        (media.sender_id, filters.sender_id),
+        (media.width, filters.width),
+        (media.height, filters.height),
+        (media.topic_id, filters.topic_id),
     ):
         if value is not None:
             parts.append(
                 column
                 == (
                     value.lower().lstrip(".")
-                    if column is Media.extension
+                    if column is media.extension
                     else value.lower()
-                    if column is Media.mime_type
+                    if column is media.mime_type
                     else value
                 )
             )
     for column, value in (
-        (Media.file_name, filters.name),
-        (Media.message_text, filters.text),
-        (Media.caption, filters.caption),
-        (Media.sender_name, filters.sender),
+        (media.file_name, filters.name),
+        (media.message_text, filters.text),
+        (media.caption, filters.caption),
+        (media.sender_name, filters.sender),
     ):
         if value:
             parts.append(fold(column).contains(value.casefold(), autoescape=True))
     for column, low, high in (
-        (Media.duration, filters.min_duration, filters.max_duration),
-        (Media.file_size, filters.min_size, filters.max_size),
+        (media.duration, filters.min_duration, filters.max_duration),
+        (media.file_size, filters.min_size, filters.max_size),
         (
-            Media.message_date,
+            media.message_date,
             iso_date(filters.from_date) if filters.from_date else None,
             iso_date(filters.to_date) if filters.to_date else None,
         ),
@@ -163,37 +169,37 @@ def predicate(account_id: int, chat_id: int | None, filters: Filters, fts: bool)
         if high is not None:
             parts.append(column <= high)
     if filters.resolution is not None:
-        parts.append(func.min(Media.width, Media.height) == filters.resolution)
+        parts.append(func.min(media.width, media.height) == filters.resolution)
     if filters.orientation:
         parts.append(
             {
-                "portrait": Media.height > Media.width,
-                "landscape": Media.width > Media.height,
-                "square": Media.width == Media.height,
+                "portrait": media.height > media.width,
+                "landscape": media.width > media.height,
+                "square": media.width == media.height,
             }[filters.orientation]
         )
     if filters.aspect:
         width, height = map(int, filters.aspect.split(":"))
         parts.append(
-            func.abs(Media.width * height - Media.height * width) <= Media.height * width * 0.02
+            func.abs(media.width * height - media.height * width) <= media.height * width * 0.02
         )
     if filters.has_caption is not None:
         parts.append(
-            (func.coalesce(Media.caption, "") != "")
+            (func.coalesce(media.caption, "") != "")
             if filters.has_caption
-            else (func.coalesce(Media.caption, "") == "")
+            else (func.coalesce(media.caption, "") == "")
         )
     if filters.local is not None:
         parts.append(
-            Media.local_file_path.is_not(None) if filters.local else Media.local_file_path.is_(None)
+            media.local_file_path.is_not(None) if filters.local else media.local_file_path.is_(None)
         )
     q = filters.q.strip()
     recognized = select(LocalAnalysis.media_id).where(
-        LocalAnalysis.media_id == Media.id,
-        LocalAnalysis.file_key == Media.local_file_path,
+        LocalAnalysis.media_id == media.id,
+        LocalAnalysis.file_key == media.local_file_path,
         LocalAnalysis.recognized_text != "",
-        Media.protected.is_(False),
-        Media.chat_id.in_(select(Chat.id).where(Chat.protected.is_(False))),
+        media.protected.is_(False),
+        media.chat_id.in_(select(Chat.id).where(Chat.protected.is_(False))),
     )
     if q:
         recognized = recognized.where(
@@ -205,7 +211,7 @@ def predicate(account_id: int, chat_id: int | None, filters: Filters, fts: bool)
         tokens = re.findall(r"[^\W_]+", q, re.UNICODE)
         if fts and tokens:
             match = " ".join(f'"{token}"*' for token in tokens)
-            indexed = Media.id.in_(
+            indexed = media.id.in_(
                 select(literal_column("rowid"))
                 .select_from(literal_fts)
                 .where(literal_column("media_fts").match(match))
@@ -215,10 +221,10 @@ def predicate(account_id: int, chat_id: int | None, filters: Filters, fts: bool)
                 *(
                     fold(col).contains(q.casefold(), autoescape=True)
                     for col in (
-                        Media.file_name,
-                        Media.caption,
-                        Media.message_text,
-                        Media.sender_name,
+                        media.file_name,
+                        media.caption,
+                        media.message_text,
+                        media.sender_name,
                     )
                 )
             )
@@ -229,19 +235,23 @@ def predicate(account_id: int, chat_id: int | None, filters: Filters, fts: bool)
 literal_fts = table("media_fts")
 
 
-def order_by(filters: Filters) -> tuple:
-    column = {
-        "date": Media.message_date,
-        "indexed": Media.indexed_at,
-        "duration": Media.duration,
-        "size": Media.file_size,
-        "name": fold(Media.file_name),
-        "width": Media.width,
-        "height": Media.height,
-        "pixels": Media.width * Media.height,
-        "type": Media.media_type,
-        "sender": fold(Media.sender_name),
+def sort_column(filters: Filters, media=Media):
+    return {
+        "date": media.message_date,
+        "indexed": media.indexed_at,
+        "duration": media.duration,
+        "size": media.file_size,
+        "name": fold(media.file_name),
+        "width": media.width,
+        "height": media.height,
+        "pixels": media.width * media.height,
+        "type": media.media_type,
+        "sender": fold(media.sender_name),
     }[filters.sort]
+
+
+def order_by(filters: Filters) -> tuple:
+    column = sort_column(filters)
     if filters.order == "asc":
         return column.asc().nulls_last(), Media.id.asc()
     return column.desc().nulls_last(), Media.id.desc()
@@ -258,16 +268,118 @@ def media_info(item: Media, chat: Chat) -> dict:
     }
 
 
-def attachment_kind():
-    # Only native photos receive a JPG extension without a filename from metadata().
-    # Document filenames and extensions are populated together.
-    return case(
-        (
-            (Media.media_type == "photo") & Media.file_name.is_(None) & (Media.extension == "jpg"),
-            "photo",
-        ),
-        else_="document",
+def comes_before(other, filters: Filters):
+    value = sort_column(filters)
+    other_value = sort_column(filters, other)
+    if filters.order == "asc":
+        better_value = other_value < value
+        better_id = other.id < Media.id
+    else:
+        better_value = other_value > value
+        better_id = other.id > Media.id
+    return or_(
+        better_value,
+        and_(value.is_(None), other_value.is_not(None)),
+        and_(other_value.is_not_distinct_from(value), better_id),
     )
+
+
+async def library_page(db: Database, account_id: int, filters: LibraryFilters) -> dict:
+    criteria = predicate(account_id, None, filters, db.fts)
+    file_id = Media.telegram_document_id
+    kind = attachment_kind(Media)
+    other = aliased(Media)
+    same_attachment = (
+        other.telegram_document_id == file_id,
+        attachment_kind(other) == kind,
+    )
+    visible_copy = (
+        select(other.id)
+        .where(
+            *predicate(account_id, None, Filters(), db.fts, media=other),
+            *same_attachment,
+        )
+        .correlate(Media)
+    )
+    copies = visible_copy.with_only_columns(func.count()).scalar_subquery()
+    multiple = visible_copy.where(other.id != Media.id).exists()
+
+    async with db.sessions() as session:
+        if filters.duplicate_of is not None:
+            seed = (
+                await session.execute(
+                    select(file_id, kind).where(
+                        *predicate(account_id, None, Filters(), db.fts),
+                        Media.id == filters.duplicate_of,
+                        file_id.is_not(None),
+                    )
+                )
+            ).one_or_none()
+            if seed is None:
+                raise HTTPException(404, "Файл для сравнения не найден.")
+            criteria.extend((file_id == seed[0], kind == seed[1], multiple))
+            count = select(func.count()).select_from(Media).where(*criteria)
+            picks = select(Media.id).where(*criteria)
+        else:
+            if filters.duplicates:
+                criteria.extend((file_id.is_not(None), multiple))
+            groups = (
+                select(file_id.label("file_id"), func.count().label("occurrences"))
+                .where(*criteria)
+                .group_by(file_id, kind)
+                .subquery()
+            )
+            count = select(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (groups.c.file_id.is_(None), groups.c.occurrences),
+                            else_=1,
+                        )
+                    ),
+                    0,
+                )
+            )
+            # Restrict the inner lookup to copies of this attachment before applying
+            # range filters. LIMIT -1 prevents SQLite from flattening the lookup and
+            # scanning the whole duration or date range for every candidate.
+            members = visible_copy.with_only_columns(other).limit(-1).subquery()
+            candidate = aliased(Media, members)
+            better_match = (
+                select(candidate.id)
+                .where(
+                    *predicate(account_id, None, filters, db.fts, media=candidate),
+                    comes_before(candidate, filters),
+                )
+                .correlate(Media)
+                .exists()
+            )
+            picks = select(Media.id).where(*criteria, or_(file_id.is_(None), ~better_match))
+
+        ids = (
+            await session.scalars(
+                picks.order_by(*order_by(filters)).offset(filters.offset).limit(filters.limit + 1)
+            )
+        ).all()
+        total = await session.scalar(count)
+        items = []
+        if ids:
+            found = await session.execute(
+                select(Media, Chat, copies)
+                .join(Chat, Chat.id == Media.chat_id)
+                .where(Media.id.in_(ids[: filters.limit]))
+                .order_by(*order_by(filters))
+            )
+            for item, chat, occurrences in found:
+                values = media_info(item, chat)
+                if occurrences > 1:
+                    values["duplicate_count"] = occurrences
+                items.append(values)
+    return {
+        "items": items,
+        "total": total,
+        "next_offset": filters.offset + filters.limit if len(ids) > filters.limit else None,
+    }
 
 
 async def page_media(
@@ -276,6 +388,8 @@ async def page_media(
     filters: PageFilters,
     chat: Chat | None = None,
 ) -> dict:
+    if isinstance(filters, LibraryFilters) and filters.similar_to is None:
+        return await library_page(db, account_id, filters)
     criteria = predicate(account_id, chat.id if chat else None, filters, db.fts)
     query = select(Media, Chat).join(Chat, Chat.id == Media.chat_id)
     async with db.sessions() as session:
@@ -317,53 +431,6 @@ async def page_media(
             query = query.join(ranked, Media.id == ranked.c.media_id).add_columns(ranked.c.distance)
             criteria.append(ranked.c.distance <= SIMILAR_LIMIT)
             ordering = (ranked.c.distance, *ordering)
-        library_groups = not similarity and isinstance(filters, LibraryFilters)
-        if library_groups:
-            visible = predicate(account_id, None, Filters(), db.fts)
-            kind = attachment_kind()
-            file_id = Media.telegram_document_id
-            groups = select(
-                file_id.label("file_id"),
-                kind.label("kind"),
-                func.count().label("copies"),
-            ).where(*visible, file_id.is_not(None))
-            if filters.duplicate_of is not None:
-                seed = (
-                    await session.execute(
-                        select(file_id, kind).where(
-                            *visible, Media.id == filters.duplicate_of, file_id.is_not(None)
-                        )
-                    )
-                ).one_or_none()
-                if seed is None:
-                    raise HTTPException(404, "Файл для сравнения не найден.")
-                groups = groups.where(file_id == seed[0], kind == seed[1])
-            duplicates = groups.group_by(file_id, kind).having(func.count() > 1).subquery()
-            if filters.duplicate_of is None:
-                # Rank only matching occurrences. Missing Telegram IDs remain individual files.
-                ranked = (
-                    select(
-                        Media.id.label("media_id"),
-                        func.row_number()
-                        .over(
-                            partition_by=(file_id, kind, case((file_id.is_(None), Media.id))),
-                            order_by=ordering,
-                        )
-                        .label("position"),
-                    )
-                    .where(*criteria)
-                    .subquery()
-                )
-                query = query.join(
-                    ranked, (Media.id == ranked.c.media_id) & (ranked.c.position == 1)
-                )
-                criteria = []
-            query = query.join(
-                duplicates,
-                (file_id == duplicates.c.file_id) & (kind == duplicates.c.kind),
-                isouter=not (filters.duplicates or filters.duplicate_of is not None),
-            )
-            query = query.add_columns(duplicates.c.copies)
         query = query.where(*criteria)
         total = await session.scalar(
             select(func.count()).select_from(
@@ -380,8 +447,6 @@ async def page_media(
         values = media_info(row[0], row[1])
         if similarity:
             values["similarity"] = round(100 * (1 - row[2] / HASH_BITS))
-        if library_groups and row[2] is not None:
-            values["duplicate_count"] = row[2]
         items.append(values)
     return {
         "items": items,

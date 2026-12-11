@@ -5,7 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
     "aiosqlite>=0.21,<1",
     "alembic>=1.16,<2",
-    "fastapi>=0.116,<1",
+    "fastapi>=0.165.2,<1",
     "openpyxl>=3.1,<4",
     "pydantic-settings>=2.10,<3",
     "sqlalchemy[asyncio]>=2.0.43,<2.1",

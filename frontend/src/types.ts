@@ -119,7 +119,11 @@ export type TopicPage = {
   next: TopicCursor | null;
 };
 
-export type Settings = { cache_mb: number; cache_bytes: number };
+export type Settings = {
+  cache_mb: number;
+  cache_bytes: number;
+  downloads_bytes: number;
+};
 export type Bin = { label: string; total: number };
 export type Extreme = { id: number; file_name: string | null; value: number };
 export type Stats = {

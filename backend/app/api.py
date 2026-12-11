@@ -324,7 +324,13 @@ async def download(request: Request, media_id: int):
 
 @api.post("/media/{media_id}/save")
 async def save(request: Request, media_id: int):
-    await request.app.state.files.save(*(await media_record(request, media_id)))
+    await request.app.state.files.update_copy(authorized(request).id, media_id, remove=False)
+    return {"ok": True}
+
+
+@api.delete("/media/{media_id}/save")
+async def remove_copy(request: Request, media_id: int):
+    await request.app.state.files.update_copy(authorized(request).id, media_id, remove=True)
     return {"ok": True}
 
 
@@ -443,7 +449,9 @@ async def export(
 @api.get("/settings")
 async def settings(request: Request):
     cache = request.app.state.cache
-    return {"cache_mb": cache.budget // 1048576, "cache_bytes": cache.size}
+    account = request.app.state.telegram.account
+    downloads = await request.app.state.files.downloads_bytes(account.id if account else None)
+    return {"cache_mb": cache.budget // 1048576, "cache_bytes": cache.size, "downloads_bytes": downloads}
 
 
 @api.patch("/settings")

@@ -1,18 +1,21 @@
 import asyncio
 import re
+import stat
 import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from starlette.responses import Response, StreamingResponse
 from telethon import errors, types
 
-from .db import Chat, Database, Media
+from .db import Chat, Database, LocalAnalysis, Media
 from .metadata import metadata
 from .telegram import Telegram
 
@@ -280,6 +283,7 @@ class MediaFiles:
         self.telegram = telegram
         self.transfers = asyncio.Semaphore(4)
         self.key_locks = [asyncio.Lock() for _ in range(32)]
+        self.copy_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
     def check_account(self, account_id: int):
         account, client = self.telegram.authorized()
@@ -465,7 +469,13 @@ class MediaFiles:
 
         use_local = item.local_file_path and await disk_io(self.local_matches, local, item.file_size)
         body = local_body() if use_local else self.body(client, message, item, chat, start, end)
-        leading = await anext(body, None)
+        try:
+            leading = await anext(body, None)
+        except FileNotFoundError:
+            if not use_local:
+                raise
+            body = self.body(client, message, item, chat, start, end)
+            leading = await anext(body, None)
 
         async def output():
             try:
@@ -485,17 +495,35 @@ class MediaFiles:
         except FileNotFoundError:
             return False
 
-    async def save(self, item: Media, chat: Chat) -> None:
+    async def update_copy(self, account_id: int, media_id: int, *, remove: bool) -> None:
+        async with self.copy_locks.setdefault(media_id, asyncio.Lock()):
+            self.check_account(account_id)
+            async with self.db.sessions() as session:
+                item, chat = await owned_media(session, account_id, media_id)
+            if remove:
+                await self._remove_copy(item)
+            else:
+                await self._save_copy(item, chat)
+
+    async def _save_copy(self, item: Media, chat: Chat) -> None:
         client, message = await self.live(item, chat)
         key = self.cache_key(item)
         target = self.cache.root / "downloads" / key
+        if item.local_file_path == key and await disk_io(self.local_matches, target, item.file_size):
+            return
         temp_path = None
+        replaced = False
 
         def new_output():
             nonlocal temp_path
             output = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
             temp_path = Path(output.name)
             return output
+
+        def install_copy():
+            nonlocal replaced
+            temp_path.replace(target)
+            replaced = True
 
         try:
             async with disk_open(new_output) as output:
@@ -508,6 +536,7 @@ class MediaFiles:
                     update(Media)
                     .where(
                         Media.id == item.id,
+                        Media.account_id == item.account_id,
                         Media.is_deleted.is_(False),
                         Media.telegram_document_id == item.telegram_document_id,
                     )
@@ -515,7 +544,69 @@ class MediaFiles:
                 )
                 if result.rowcount != 1:
                     raise HTTPException(409, "Вложение изменилось. Повторите запрос.")
-                await disk_io(temp_path.replace, target)
+                self.check_account(item.account_id)
+                await disk_io(install_copy)
+        except BaseException:
+            if replaced:
+                await disk_io(target.unlink, missing_ok=True)
+            raise
         finally:
             if temp_path is not None:
                 await disk_io(temp_path.unlink, missing_ok=True)
+
+    async def _remove_copy(self, item: Media) -> None:
+        key = item.local_file_path
+        if key is None:
+            return
+        target = self.cache.root / "downloads" / self.cache_key(item)
+        discarded = target.with_name(f".{target.name}.{uuid4().hex}.deleted")
+        try:
+            async with self.db.sessions.begin() as session:
+                updated = await session.execute(
+                    update(Media)
+                    .where(
+                        Media.id == item.id,
+                        Media.account_id == item.account_id,
+                        Media.is_deleted.is_(False),
+                        Media.local_file_path == key,
+                    )
+                    .values(local_file_path=None)
+                )
+                if updated.rowcount != 1:
+                    raise HTTPException(409, "Вложение изменилось. Повторите запрос.")
+                await session.execute(
+                    delete(LocalAnalysis).where(
+                        LocalAnalysis.media_id == item.id, LocalAnalysis.file_key == key
+                    )
+                )
+                self.check_account(item.account_id)
+                if target.name == key:
+                    try:
+                        await disk_io(target.replace, discarded)
+                    except FileNotFoundError:
+                        pass
+        except BaseException:
+            try:
+                await disk_io(discarded.replace, target)
+            except FileNotFoundError:
+                pass
+            raise
+        await disk_io(discarded.unlink, missing_ok=True)
+
+    async def downloads_bytes(self, account_id: int | None) -> int:
+        if account_id is None:
+            return 0
+        size = await disk_io(self._downloads_bytes, account_id)
+        self.check_account(account_id)
+        return size
+
+    def _downloads_bytes(self, account_id: int) -> int:
+        size = 0
+        for path in (self.cache.root / "downloads").glob(f"{account_id}-*"):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                size += info.st_size
+        return size

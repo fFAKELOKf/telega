@@ -521,12 +521,14 @@ function Workspace({
     onError: (failure) => setError(errorText(failure)),
   });
   const copy = useMutation({
-    mutationFn: (id: number) =>
-      request(`/media/${id}/save`, { method: "POST" }),
+    mutationFn: ({ id, remove }: { id: number; remove: boolean }) =>
+      request(`/media/${id}/save`, { method: remove ? "DELETE" : "POST" }),
     onMutate: () => setError(""),
-    onSuccess: (_, id) => {
+    onSuccess: (_, { id }) => {
       void client.invalidateQueries({ queryKey: ["item", id] });
       void client.invalidateQueries({ queryKey: ["media"] });
+      void client.invalidateQueries({ queryKey: ["local-analysis", id] });
+      void client.invalidateQueries({ queryKey: ["settings"] });
     },
     onError: (failure) => setError(errorText(failure)),
   });
@@ -1120,8 +1122,9 @@ function Workspace({
               }}
               initiallyPlaying={item.play}
               close={() => setItem(null)}
-              saved={copy.isPending && copy.variables === item.id}
-              save={() => copy.mutate(item.id)}
+              copyPending={copy.isPending && copy.variables.id === item.id}
+              save={() => copy.mutate({ id: item.id, remove: false })}
+              removeCopy={() => copy.mutate({ id: item.id, remove: true })}
             />
           ) : (
             <aside className="details details-loading">

@@ -321,8 +321,9 @@ export function MediaDetails({
   similar,
   initiallyPlaying,
   close,
-  saved,
+  copyPending,
   save,
+  removeCopy,
 }: {
   item: Media;
   duplicateCount?: number;
@@ -331,8 +332,9 @@ export function MediaDetails({
   similar: () => void;
   initiallyPlaying: boolean;
   close: () => void;
-  saved: boolean;
+  copyPending: boolean;
   save: () => void;
+  removeCopy: () => void;
 }) {
   const [playing, setPlaying] = useState(initiallyPlaying);
   const [failed, setFailed] = useState(false);
@@ -506,14 +508,17 @@ export function MediaDetails({
               </a>
             </Button>
           )}
-          {item.telegram_document_id != null && !item.protected && (
-            <Button disabled={saved || item.local} onClick={save}>
-              {item.local
-                ? "Копия сохранена"
-                : saved
-                  ? "Сохраняется…"
-                  : "Сохранить в медиатеке"}
+          {item.local ? (
+            <Button disabled={copyPending} onClick={removeCopy}>
+              {copyPending ? "Удаляется…" : "Удалить локальную копию"}
             </Button>
+          ) : (
+            item.telegram_document_id != null &&
+            !item.protected && (
+              <Button disabled={copyPending} onClick={save}>
+                {copyPending ? "Сохраняется…" : "Сохранить в медиатеке"}
+              </Button>
+            )
           )}
         </div>
         {!item.protected &&

@@ -538,6 +538,34 @@ async def test_stream_seek_cache_refresh_and_protected(indexed):
     assert fake.offsets == [0, 0, BLOCK]
 
 
+async def test_local_copy_is_saved_once_and_removed_with_ocr(indexed):
+    client, app, chat_id = indexed
+    items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    media_id = next(item["id"] for item in items if item["message_id"] == 7)
+    route = f"/api/media/{media_id}"
+    await app.state.cache.configure(0)
+    results = await asyncio.gather(
+        client.post(f"{route}/save"), client.post(f"{route}/save")
+    )
+    assert [response.status_code for response in results] == [200, 200]
+    assert app.state.telegram.client.offsets == [0, BLOCK]
+    async with app.state.db.sessions.begin() as session:
+        item = await session.get(Media, media_id)
+        key = item.local_file_path
+        session.add(LocalAnalysis(media_id=media_id, file_key=key, kind="photo", recognized_text="OCR"))
+    path = app.state.cache.root / "downloads" / key
+    assert path.is_file()
+    assert (await client.get("/api/settings")).json()["downloads_bytes"] == len(BYTES)
+    for _ in range(2):
+        assert (await client.delete(f"{route}/save")).status_code == 200
+    assert not path.exists()
+    async with app.state.db.sessions() as session:
+        assert (await session.get(Media, media_id)).local_file_path is None
+        assert await session.get(LocalAnalysis, media_id) is None
+    assert (await client.get("/api/settings")).json()["downloads_bytes"] == 0
+    assert not (await client.get(route)).json()["local"]
+
+
 async def test_accounts_are_isolated_and_unavailable_chat(indexed):
     client, app, chat_id = indexed
     db = app.state.db

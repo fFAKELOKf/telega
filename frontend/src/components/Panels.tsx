@@ -660,7 +660,8 @@ export function SettingsDialog({ close }: { close: () => void }) {
           </label>
           <p className="muted">
             В предел входят аватары, миниатюры и части потоковых файлов.
-            Сохранённые оригиналы хранятся отдельно.
+            Локальные копии вашего аккаунта занимают{" "}
+            {formatBytes(state.data.downloads_bytes)}.
           </p>
           {error && (
             <p className="error" role="alert">

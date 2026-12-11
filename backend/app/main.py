@@ -62,6 +62,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         app.state.indexer = indexer
         app.state.chats = Chats(db, telegram)
         app.state.files = MediaFiles(app.state.cache, db, telegram)
+        await app.state.files.remove_orphaned_downloads()
         app.state.analyzer = Analyzer(db, app.state.files)
         app.state.previews = PreviewIndexer(db, app.state.files)
         app.state.preview_queue = PreviewQueue(db, indexer, app.state.previews)

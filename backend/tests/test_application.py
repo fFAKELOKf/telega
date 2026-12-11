@@ -566,6 +566,47 @@ async def test_local_copy_is_saved_once_and_removed_with_ocr(indexed):
     assert not (await client.get(route)).json()["local"]
 
 
+async def test_startup_removes_only_unreferenced_downloads(tmp_path):
+    config = Config(data_dir=tmp_path)
+    downloads = tmp_path / "downloads"
+    kept = set()
+    async with running(config, FakeTelegram()) as (_, app):
+        async with app.state.db.sessions.begin() as session:
+            for telegram_user in (101, 102):
+                account = Account(telegram_user_id=telegram_user)
+                session.add(account)
+                await session.flush()
+                chat = Chat(
+                    account_id=account.id,
+                    telegram_chat_id=77,
+                    title="Архив",
+                    chat_type="private",
+                    available=False,
+                )
+                session.add(chat)
+                await session.flush()
+                item = Media(
+                    account_id=account.id,
+                    chat_id=chat.id,
+                    message_id=1,
+                    media_type="video",
+                    message_date=iso_date(DATE),
+                    telegram_document_id=9,
+                    is_deleted=True,
+                )
+                session.add(item)
+                await session.flush()
+                item.local_file_path = app.state.files.cache_key(item)
+                kept.add(item.local_file_path)
+    for name in kept | {"1-99-9", "abandoned.tmp", "tmp-old-upload", ".1-99-9.abort.deleted"}:
+        (downloads / name).write_bytes(b"test download")
+
+    async with running(config, FakeTelegram()):
+        assert {path.name for path in downloads.iterdir()} == kept
+        for name in kept:
+            assert (downloads / name).read_bytes() == b"test download"
+
+
 async def test_stream_reads_ahead_one_block_and_cancels_on_close(indexed, monkeypatch):
     client, app, chat_id = indexed
     items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]

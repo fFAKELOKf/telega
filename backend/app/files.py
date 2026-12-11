@@ -285,6 +285,17 @@ class MediaFiles:
         self.key_locks = [asyncio.Lock() for _ in range(32)]
         self.copy_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
+    async def remove_orphaned_downloads(self) -> None:
+        query = select(Media.local_file_path).where(Media.local_file_path.is_not(None))
+        async with self.db.sessions() as session:
+            linked = {path for path in await session.scalars(query) if path is not None}
+        await disk_io(self._remove_orphaned_downloads, linked)
+
+    def _remove_orphaned_downloads(self, linked: set[str]) -> None:
+        for path in (self.cache.root / "downloads").iterdir():
+            if path.name not in linked and (path.is_symlink() or path.is_file()):
+                path.unlink(missing_ok=True)
+
     def check_account(self, account_id: int):
         account, client = self.telegram.authorized()
         if account.id != account_id:

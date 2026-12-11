@@ -4,7 +4,7 @@ import stat
 import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
@@ -409,22 +409,38 @@ class MediaFiles:
         self, client, message, item: Media, chat: Chat, start: int, end: int | None
     ) -> AsyncIterator[bytes]:
         offset = start // BLOCK * BLOCK
-        while end is None or offset <= end:
-            self.check_account(item.account_id)
-            data, message = await self.block(client, message, item, chat, offset)
-            if not data:
-                if end is None:
-                    return
-                raise HTTPException(502, "Telegram вернул неполный файл.")
-            left = max(0, start - offset)
-            right = min(len(data), end - offset + 1) if end is not None else len(data)
-            if right > left:
-                yield data[left:right]
-            if len(data) < BLOCK:
-                if end is not None and offset + len(data) <= end:
+        pending = None
+        try:
+            while end is None or offset <= end:
+                self.check_account(item.account_id)
+                if pending is None:
+                    data, message = await self.block(client, message, item, chat, offset)
+                else:
+                    data, message = await pending
+                    pending = None
+                self.check_account(item.account_id)
+                if not data:
+                    if end is None:
+                        return
                     raise HTTPException(502, "Telegram вернул неполный файл.")
-                return
-            offset += BLOCK
+                next_offset = offset + BLOCK
+                if len(data) == BLOCK and end is not None and next_offset <= end:
+                    pending = asyncio.create_task(
+                        self.block(client, message, item, chat, next_offset)
+                    )
+                left = max(0, start - offset)
+                right = min(len(data), end - offset + 1) if end is not None else len(data)
+                if right > left:
+                    yield data[left:right]
+                if len(data) < BLOCK:
+                    if end is not None and offset + len(data) <= end:
+                        raise HTTPException(502, "Telegram вернул неполный файл.")
+                    return
+                offset = next_offset
+        finally:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     async def response(
         self, item: Media, chat: Chat, requested: str | None, download: bool, head: bool
@@ -528,8 +544,9 @@ class MediaFiles:
         try:
             async with disk_open(new_output) as output:
                 end = item.file_size - 1 if item.file_size is not None else None
-                async for chunk in self.body(client, message, item, chat, 0, end):
-                    await disk_io(output.write, chunk)
+                async with aclosing(self.body(client, message, item, chat, 0, end)) as chunks:
+                    async for chunk in chunks:
+                        await disk_io(output.write, chunk)
             self.check_account(item.account_id)
             async with self.db.sessions.begin() as session:
                 result = await session.execute(

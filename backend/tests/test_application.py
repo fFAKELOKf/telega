@@ -18,7 +18,7 @@ from telethon import errors, types
 
 from app.config import Config
 from app.db import Account, Chat, LocalAnalysis, Media, PreviewAnalysis
-from app.files import BLOCK, DiskCache, read_range, select_thumbnail
+from app.files import BLOCK, DiskCache, owned_media, read_range, select_thumbnail
 from app.indexing import PAGE
 from app.main import create_app
 from app.metadata import iso_date, metadata
@@ -564,6 +564,58 @@ async def test_local_copy_is_saved_once_and_removed_with_ocr(indexed):
         assert await session.get(LocalAnalysis, media_id) is None
     assert (await client.get("/api/settings")).json()["downloads_bytes"] == 0
     assert not (await client.get(route)).json()["local"]
+
+
+async def test_stream_reads_ahead_one_block_and_cancels_on_close(indexed, monkeypatch):
+    client, app, chat_id = indexed
+    items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    media_id = next(item["id"] for item in items if item["message_id"] == 7)
+    files = app.state.files
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    offsets = []
+
+    async def delayed_block(client, message, item, chat, offset):
+        offsets.append(offset)
+        if offset == BLOCK:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        return BYTES[offset : offset + BLOCK], message
+
+    monkeypatch.setattr(files, "block", delayed_block)
+    async with app.state.db.sessions() as session:
+        item, chat = await owned_media(session, app.state.telegram.account.id, media_id)
+    response = await files.response(item, chat, f"bytes=0-{BLOCK + 9}", False, False)
+    try:
+        assert await anext(response.body_iterator) == BYTES[:BLOCK]
+        await asyncio.wait_for(started.wait(), 1)
+        assert offsets == [0, BLOCK]
+    finally:
+        await response.body_iterator.aclose()
+    assert cancelled.is_set()
+
+
+@pytest.mark.parametrize("protected", [False, True])
+async def test_stream_revalidates_attachment_before_using_cached_blocks(indexed, protected):
+    client, app, chat_id = indexed
+    items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    media_id = next(item["id"] for item in items if item["message_id"] == 7)
+    route = f"/api/media/{media_id}/stream"
+    headers = {"Range": "bytes=0-12"}
+    first = await client.get(route, headers=headers)
+    assert first.status_code == 206 and first.content == BYTES[:13]
+    fake = app.state.telegram.client
+    changed = message(7, protected=protected)
+    if not protected:
+        changed.document.id += 1
+    fake.history[CHANNEL_ID] = [
+        changed if item.id == changed.id else item for item in fake.history[CHANNEL_ID]
+    ]
+    assert (await client.get(route, headers=headers)).status_code == (403 if protected else 409)
+    assert fake.offsets == [0]
 
 
 async def test_accounts_are_isolated_and_unavailable_chat(indexed):

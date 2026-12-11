@@ -217,6 +217,22 @@ npm run build
 npm audit --omit=dev
 ```
 
+### Воспроизведение блокировки цикла событий
+
+`test_cache_write_yields_to_the_event_loop` проверяет, что цикл событий продолжает работу, пока записывается блок кеша. Из корня репозитория можно перенести только этот тест на коммит перед исправлением и запустить его в отдельной рабочей копии.
+
+```sh
+before="$(mktemp -d)/before-disk-io"
+git worktree add --detach "$before" cc568ae^
+git diff cc568ae^ cc568ae -- backend/tests/test_application.py |
+    git -C "$before" apply
+(cd "$before/backend" && uv run --locked pytest -q -k cache_write_yields --tb=short)
+git -C "$before" restore -- backend/tests/test_application.py
+git worktree remove "$before"
+```
+
+На `ba717dc` тест падает на `assert not put.done()`. Уведомление о начале записи обрабатывается только после завершения синхронной операции. На текущем коде тот же тест проходит, а запись продолжается в рабочем потоке.
+
 Проверено в Linux:
 
 - Pytest проверяет приложение на подставном Telegram-клиенте. Тест с личным аккаунтом запускается отдельно.

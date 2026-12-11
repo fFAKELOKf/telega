@@ -3,16 +3,18 @@ import re
 import stat
 import tempfile
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+from anyio import CancelScope
 from fastapi import HTTPException
 from sqlalchemy import delete, select, update
 from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 from telethon import errors, types
 
 from .db import Chat, Database, LocalAnalysis, Media
@@ -276,6 +278,40 @@ def select_thumbnail(message):
     return (smaller or visual[:1] or stripped or [None])[-1]
 
 
+class MediaStreamResponse(StreamingResponse):
+    def __init__(
+        self,
+        source: AsyncGenerator[bytes, None],
+        leading: bytes | None,
+        *,
+        status_code: int,
+        media_type: str,
+        headers: dict[str, str],
+    ):
+        self._source = source
+        self._chunks = self._iterate(leading)
+        super().__init__(self._chunks, status_code=status_code, media_type=media_type, headers=headers)
+
+    async def _iterate(self, leading: bytes | None) -> AsyncGenerator[bytes, None]:
+        try:
+            if leading is not None:
+                yield leading
+            async for chunk in self._source:
+                yield chunk
+        finally:
+            with CancelScope(shield=True):
+                await self._source.aclose()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                await self._chunks.aclose()
+                # The source is already primed even if sending the headers failed.
+                await self._source.aclose()
+
+
 class MediaFiles:
     def __init__(self, cache: DiskCache, db: Database, telegram: Telegram):
         self.cache = cache
@@ -418,7 +454,7 @@ class MediaFiles:
 
     async def body(
         self, client, message, item: Media, chat: Chat, start: int, end: int | None
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes, None]:
         offset = start // BLOCK * BLOCK
         pending = None
         try:
@@ -504,16 +540,7 @@ class MediaFiles:
             body = self.body(client, message, item, chat, start, end)
             leading = await anext(body, None)
 
-        async def output():
-            try:
-                if leading is not None:
-                    yield leading
-                async for chunk in body:
-                    yield chunk
-            finally:
-                await body.aclose()
-
-        return StreamingResponse(output(), status_code=status, media_type=mime, headers=headers)
+        return MediaStreamResponse(body, leading, status_code=status, media_type=mime, headers=headers)
 
     @staticmethod
     def local_matches(path: Path, size: int | None) -> bool:

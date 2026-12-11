@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -392,11 +392,16 @@ class Indexer:
 
     async def run(self, job_id: int) -> None:
         failures = 0
+
+        def reset_failures():
+            nonlocal failures
+            failures = 0
+
         try:
             async with self.gate:
                 while True:
                     try:
-                        await self.scan(job_id)
+                        await self.scan(job_id, reset_failures)
                         return
                     except errors.FloodWaitError as error:
                         await self.mark(job_id, "waiting", explain(error), retry=error.seconds)
@@ -430,7 +435,7 @@ class Indexer:
             if status == "error":
                 job.finished_at = now()
 
-    async def scan(self, job_id: int) -> None:
+    async def scan(self, job_id: int, after_checkpoint: Callable[[], None]) -> None:
         account, client = self.telegram.authorized()
         async with self.db.sessions() as session:
             job = await self.owned_job(session, account.id, job_id)
@@ -472,9 +477,11 @@ class Indexer:
                 items.append(item)
             if len(messages) == PAGE:
                 await self.checkpoint(job_id, chat, messages, items)
+                after_checkpoint()
                 messages, items = [], []
         if messages:
             await self.checkpoint(job_id, chat, messages, items)
+            after_checkpoint()
         await self.complete(job_id)
 
     async def checkpoint(

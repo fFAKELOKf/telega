@@ -460,6 +460,42 @@ def test_range_parser(header, size, expected):
     assert read_range(header, size) == expected
 
 
+@pytest.mark.parametrize("progress", [False, True])
+async def test_network_retry_budget_resets_after_checkpoint(app_context, monkeypatch, progress):
+    client, app = app_context
+    await login(client)
+    chat = (await select_chat(client))["id"]
+    fake = app.state.telegram.client
+    total = 4 * PAGE + 1
+    fake.history[CHANNEL_ID] = [empty_message(i) for i in range(total, 0, -1)]
+    iter_messages = fake.iter_messages
+    mark = app.state.indexer.mark
+    retries = []
+    attempts = 0
+
+    async def scan(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        count = 0
+        async for item in iter_messages(*args, **kwargs):
+            if attempts <= 4 and (not progress or count == PAGE):
+                raise ConnectionError()
+            yield item
+            count += 1
+
+    async def mark_without_delay(job_id, status, error=None, retry=None):
+        if retry:
+            retries.append(retry)
+        await mark(job_id, status, error)
+
+    monkeypatch.setattr(fake, "iter_messages", scan)
+    monkeypatch.setattr(app.state.indexer, "mark", mark_without_delay)
+    response = await client.post(f"/api/chats/{chat}/index", json={"mode": "full"})
+    job = await wait_for_job(client, response.json()["id"], "done" if progress else "error")
+    assert job["processed_messages"] == (total if progress else 0)
+    assert retries == ([2, 2, 2, 2] if progress else [2, 4, 8])
+
+
 async def test_stream_seek_cache_refresh_and_protected(indexed):
     client, app, chat = indexed
     items = (await client.get(f"/api/chats/{chat}/media")).json()["items"]

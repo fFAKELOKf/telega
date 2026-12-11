@@ -8,7 +8,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class Config(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="TMB_", env_file=ROOT / ".env", env_ignore_empty=True, extra="ignore"
+        env_prefix="TMB_",
+        env_file=ROOT / ".env",
+        env_ignore_empty=True,
+        extra="ignore",
+        hide_input_in_errors=True,
     )
 
     api_id: int | None = None

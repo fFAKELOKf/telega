@@ -2,8 +2,10 @@ import asyncio
 import csv
 import io
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from stat import S_IMODE
 from types import SimpleNamespace
 
 import httpx
@@ -118,6 +120,57 @@ async def test_bootstrap_same_origin_and_csrf(app_context):
     invalid = await client.post("/api/auth/send-code", json={**LOGIN, "api_hash": "secret" * 20})
     assert invalid.status_code == 422
     assert "secret" not in invalid.text
+
+
+@pytest.mark.parametrize("allowed_hosts", ["", "telega.example.test"])
+async def test_health_accepts_loopback_without_a_session(tmp_path, monkeypatch, allowed_hosts):
+    monkeypatch.setenv("TMB_ALLOWED_HOSTS", allowed_hosts)
+    app = create_app(Config(data_dir=tmp_path))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+        health = await client.get("/api/health")
+        assert health.status_code == 200 and health.json() == {"status": "ok"}
+        denied = await client.get("/api/health", headers={"Host": "denied.example.test"})
+        assert denied.status_code == 400
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+@pytest.mark.parametrize("existing", [False, True])
+async def test_telegram_session_permissions_before_open(app_context, monkeypatch, existing):
+    client, app = app_context
+    telegram = app.state.telegram
+    path = telegram.session_path
+    journal = path.with_name(path.name + "-journal")
+    if existing:
+        for file in (path, journal):
+            file.touch()
+            file.chmod(0o644)
+    original = telegram.factory
+
+    def check_permissions(*args, **kwargs):
+        assert S_IMODE(path.parent.stat().st_mode) == 0o700
+        assert S_IMODE(path.stat().st_mode) == 0o600
+        if existing:
+            assert S_IMODE(journal.stat().st_mode) == 0o600
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(telegram, "factory", check_permissions)
+    await login(client)
+
+
+async def test_unexpected_auth_error_does_not_expose_request_data(app_context, monkeypatch, caplog):
+    client, app = app_context
+
+    async def fail(phone, api_id, api_hash):
+        raise RuntimeError(f"Private data: {phone} {api_hash}")
+
+    monkeypatch.setattr(app.state.telegram, "send_code", fail)
+    response = await client.post("/api/auth/send-code", json=LOGIN)
+    assert response.status_code == 500
+    assert response.text == "Internal Server Error"
+    assert "Unexpected Telegram authentication error (RuntimeError)" in caplog.text
+    assert LOGIN["api_hash"] not in caplog.text
+    assert LOGIN["phone"] not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 async def test_auth_code_2fa_restart_logout(tmp_path):

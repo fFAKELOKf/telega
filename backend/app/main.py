@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -6,7 +7,7 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.staticfiles import StaticFiles
 from telethon import errors
 
@@ -21,6 +22,7 @@ from .local_analysis import Analyzer, PreviewIndexer
 from .preview_queue import PreviewQueue
 from .telegram import NETWORK, REVOKED, Telegram, explain
 
+logger = logging.getLogger(__name__)
 COOKIE = "tmb_local"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 POLICY = (
@@ -122,7 +124,13 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
                     and request.headers.get("x-tmb-request") != "1"
                 ):
                     return JSONResponse({"detail": "Проверка CSRF не пройдена."}, status_code=403)
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            if not request.url.path.startswith("/api/auth/"):
+                raise
+            logger.error("Unexpected Telegram authentication error (%s)", type(error).__name__)
+            response = PlainTextResponse("Internal Server Error", status_code=500)
         response.headers["Content-Security-Policy"] = POLICY
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"

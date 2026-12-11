@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 
@@ -20,6 +21,7 @@ REVOKED = (
     errors.SessionExpiredError,
 )
 NETWORK = (OSError, TimeoutError, errors.ServerError)
+SESSION_SIDECARS = ("-journal", "-shm", "-wal")
 
 
 def explain(error: Exception) -> str:
@@ -69,6 +71,7 @@ class Telegram:
     def stored_credentials(self) -> tuple[int, str] | None:
         if self.credentials_file.is_file():
             try:
+                self.credentials_file.chmod(0o600)
                 values = json.loads(self.credentials_file.read_text(encoding="utf-8"))
                 return int(values["api_id"]), str(values["api_hash"])
             except (OSError, KeyError, TypeError, ValueError):
@@ -98,8 +101,14 @@ class Telegram:
         if self.client is not None and self.credentials != credentials:
             await self.disconnect()
         if self.client is None:
+            session_path = self.session_path
+            session_path.touch(mode=0o600)
+            session_path.chmod(0o600)
+            for suffix in SESSION_SIDECARS:
+                with suppress(FileNotFoundError):
+                    session_path.with_name(session_path.name + suffix).chmod(0o600)
             self.client = self.factory(
-                str(self.session_path),
+                str(session_path),
                 *credentials,
                 flood_sleep_threshold=0,
                 request_retries=2,
@@ -108,8 +117,6 @@ class Telegram:
                 receive_updates=True,
             )
             self.credentials = credentials
-            if self.session_path.exists():
-                self.session_path.chmod(0o600)
             if self.bind_events is not None:
                 self.bind_events(self.client)
         if not self.client.is_connected():
@@ -242,7 +249,7 @@ class Telegram:
         self.pending = None
         self.waiting_password = False
         await self.disconnect()
-        for suffix in ("", "-journal", "-shm", "-wal"):
+        for suffix in ("", *SESSION_SIDECARS):
             self.session_path.with_name(self.session_path.name + suffix).unlink(missing_ok=True)
 
     async def logout(self) -> None:

@@ -3,6 +3,10 @@ services:
     image: "${TMB_IMAGE:-telegram-media-browser:local}"
     build: .
     restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:${TMB_PORT:-4173}:4173"
     environment:
@@ -12,14 +16,5 @@ services:
       TMB_CACHE_MB: "${TMB_CACHE_MB:-512}"
     volumes:
       - media-data:/data
-    healthcheck:
-      test:
-        - CMD
-        - /app/backend/.venv/bin/python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4173/api/health', timeout=3)"
-      interval: 10s
-      timeout: 5s
-      retries: 5
 volumes:
   media-data:

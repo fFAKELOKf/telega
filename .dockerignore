@@ -1,8 +1,9 @@
-.git
-.env
-.env.*
+**/.git
+**/.env*
 data
 **/*.session*
+**/sessions/credentials.json
+**/sessions/credentials.tmp
 **/node_modules
 **/.venv
 **/dist

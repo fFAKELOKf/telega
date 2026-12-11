@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1.7
+# Pin the BuildKit frontend for secret/cache mounts and COPY permissions.
 
 FROM node:22-bookworm-slim AS web
 WORKDIR /app/frontend
@@ -35,9 +36,10 @@ COPY --from=web --chmod=0755 /app/frontend/dist /app/frontend/dist
 COPY --chmod=0755 backend/app ./app
 ENV PATH="/app/backend/.venv/bin:$PATH" \
     TMB_DATA_DIR=/data \
+    NO_PROXY=127.0.0.1,localhost \
     PYTHONDONTWRITEBYTECODE=1
 USER media
 EXPOSE 4173
-HEALTHCHECK --interval=10s --timeout=5s --retries=5 \
+HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=5 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4173/api/health', timeout=3).close()"]
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "4173", "--no-access-log"]

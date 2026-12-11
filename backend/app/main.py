@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import secrets
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
@@ -36,7 +35,7 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
     config = config or Config()
     token = secrets.token_urlsafe(32)
     remote_hosts = {
-        h.strip().lower() for h in os.getenv("TMB_ALLOWED_HOSTS", "").split(",") if h.strip()
+        h.strip().lower() for h in config.allowed_hosts.split(",") if h.strip()
     } - LOOPBACK
     allowed_hosts = LOOPBACK | remote_hosts
 

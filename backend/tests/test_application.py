@@ -133,6 +133,21 @@ async def test_health_accepts_loopback_without_a_session(tmp_path, monkeypatch, 
         assert denied.status_code == 400
 
 
+async def test_remote_host_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.delenv("TMB_ALLOWED_HOSTS", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("TMB_ALLOWED_HOSTS=Telega.Example.Test\n", encoding="utf-8")
+    app = create_app(Config(data_dir=tmp_path, _env_file=env_file))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://telega.example.test"
+    ) as client:
+        response = await client.get("/api/local", headers={"Origin": "https://telega.example.test"})
+        assert response.status_code == 200
+        assert "Secure" in response.headers["set-cookie"]
+        denied = await client.get("/api/local", headers={"Origin": "http://telega.example.test"})
+        assert denied.status_code == 403
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
 @pytest.mark.parametrize("existing", [False, True])
 async def test_telegram_session_permissions_before_open(app_context, monkeypatch, existing):

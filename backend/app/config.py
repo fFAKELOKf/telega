@@ -21,6 +21,7 @@ class Config(BaseSettings):
     static_dir: Path = ROOT / "frontend" / "dist"
     port: int = 4173
     cache_mb: int = 512
+    allowed_hosts: str = ""
 
     def prepare(self) -> None:
         for folder in ("", "sessions", "thumbnails", "chunks", "downloads"):

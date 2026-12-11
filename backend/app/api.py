@@ -128,6 +128,7 @@ async def chats(
         results = (
             await session.scalars(
                 query.order_by(
+                    Chat.media_count.desc(),
                     Chat.favorite.desc(),
                     func.unicode_fold(Chat.title),
                     Chat.id,

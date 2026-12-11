@@ -190,6 +190,25 @@ async def test_chat_fetch_search_archive_and_network(app_context):
     assert (await client.get("/api/chats")).json()["items"]
 
 
+async def test_chat_pages_order_by_indexed_media_count(indexed):
+    client, _, indexed_chat_id = indexed
+    favorite = await select_chat(client, name="Марина")
+    assert (
+        await client.patch(f"/api/chats/{favorite['id']}", json={"favorite": True})
+    ).status_code == 200
+
+    params = {"archived": False, "limit": 1}
+    first = await client.get("/api/chats", params=params)
+    assert first.status_code == 200
+    first_page = first.json()
+    assert first_page["items"][0]["id"] == indexed_chat_id
+    assert first_page["items"][0]["media_count"] == 5
+
+    second = await client.get("/api/chats", params={**params, "offset": first_page["next_offset"]})
+    assert second.status_code == 200
+    assert second.json()["items"][0]["id"] == favorite["id"]
+
+
 @pytest.mark.parametrize(
     ("mime", "name", "attributes", "kind"),
     [

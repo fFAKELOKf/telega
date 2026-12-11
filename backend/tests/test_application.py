@@ -3,9 +3,10 @@ import csv
 import io
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from stat import S_IMODE
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -17,7 +18,7 @@ from telethon import errors, types
 
 from app.config import Config
 from app.db import Account, Chat, LocalAnalysis, Media, PreviewAnalysis
-from app.files import BLOCK, DiskCache, read_range, select_thumbnail
+from app.files import BLOCK, DiskCache, owned_media, read_range, select_thumbnail
 from app.indexing import PAGE
 from app.main import create_app
 from app.metadata import iso_date, metadata
@@ -131,6 +132,21 @@ async def test_health_accepts_loopback_without_a_session(tmp_path, monkeypatch, 
         assert health.status_code == 200 and health.json() == {"status": "ok"}
         denied = await client.get("/api/health", headers={"Host": "denied.example.test"})
         assert denied.status_code == 400
+
+
+async def test_remote_host_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.delenv("TMB_ALLOWED_HOSTS", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("TMB_ALLOWED_HOSTS=Telega.Example.Test\n", encoding="utf-8")
+    app = create_app(Config(data_dir=tmp_path, _env_file=env_file))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://telega.example.test"
+    ) as client:
+        response = await client.get("/api/local", headers={"Origin": "https://telega.example.test"})
+        assert response.status_code == 200
+        assert "Secure" in response.headers["set-cookie"]
+        denied = await client.get("/api/local", headers={"Origin": "http://telega.example.test"})
+        assert denied.status_code == 403
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
@@ -444,6 +460,42 @@ def test_range_parser(header, size, expected):
     assert read_range(header, size) == expected
 
 
+@pytest.mark.parametrize("progress", [False, True])
+async def test_network_retry_budget_resets_after_checkpoint(app_context, monkeypatch, progress):
+    client, app = app_context
+    await login(client)
+    chat = (await select_chat(client))["id"]
+    fake = app.state.telegram.client
+    total = 4 * PAGE + 1
+    fake.history[CHANNEL_ID] = [empty_message(i) for i in range(total, 0, -1)]
+    iter_messages = fake.iter_messages
+    mark = app.state.indexer.mark
+    retries = []
+    attempts = 0
+
+    async def scan(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        count = 0
+        async for item in iter_messages(*args, **kwargs):
+            if attempts <= 4 and (not progress or count == PAGE):
+                raise ConnectionError()
+            yield item
+            count += 1
+
+    async def mark_without_delay(job_id, status, error=None, retry=None):
+        if retry:
+            retries.append(retry)
+        await mark(job_id, status, error)
+
+    monkeypatch.setattr(fake, "iter_messages", scan)
+    monkeypatch.setattr(app.state.indexer, "mark", mark_without_delay)
+    response = await client.post(f"/api/chats/{chat}/index", json={"mode": "full"})
+    job = await wait_for_job(client, response.json()["id"], "done" if progress else "error")
+    assert job["processed_messages"] == (total if progress else 0)
+    assert retries == ([2, 2, 2, 2] if progress else [2, 4, 8])
+
+
 async def test_stream_seek_cache_refresh_and_protected(indexed):
     client, app, chat = indexed
     items = (await client.get(f"/api/chats/{chat}/media")).json()["items"]
@@ -484,6 +536,223 @@ async def test_stream_seek_cache_refresh_and_protected(indexed):
         await client.get(f"{original}/download", headers={"Range": "bytes=3-7"})
     ).content == BYTES[3:8]
     assert fake.offsets == [0, 0, BLOCK]
+
+
+async def test_local_copy_is_saved_once_and_removed_with_ocr(indexed):
+    client, app, chat_id = indexed
+    items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    media_id = next(item["id"] for item in items if item["message_id"] == 7)
+    route = f"/api/media/{media_id}"
+    await app.state.cache.configure(0)
+    results = await asyncio.gather(
+        client.post(f"{route}/save"), client.post(f"{route}/save")
+    )
+    assert [response.status_code for response in results] == [200, 200]
+    assert app.state.telegram.client.offsets == [0, BLOCK]
+    async with app.state.db.sessions.begin() as session:
+        item = await session.get(Media, media_id)
+        key = item.local_file_path
+        session.add(LocalAnalysis(media_id=media_id, file_key=key, kind="photo", recognized_text="OCR"))
+    path = app.state.cache.root / "downloads" / key
+    assert path.is_file()
+    assert (await client.get("/api/settings")).json()["downloads_bytes"] == len(BYTES)
+    for _ in range(2):
+        assert (await client.delete(f"{route}/save")).status_code == 200
+    assert not path.exists()
+    async with app.state.db.sessions() as session:
+        assert (await session.get(Media, media_id)).local_file_path is None
+        assert await session.get(LocalAnalysis, media_id) is None
+    assert (await client.get("/api/settings")).json()["downloads_bytes"] == 0
+    assert not (await client.get(route)).json()["local"]
+
+
+async def test_startup_removes_only_unreferenced_downloads(tmp_path):
+    config = Config(data_dir=tmp_path)
+    downloads = tmp_path / "downloads"
+    kept = set()
+    async with running(config, FakeTelegram()) as (_, app):
+        async with app.state.db.sessions.begin() as session:
+            for telegram_user in (101, 102):
+                account = Account(telegram_user_id=telegram_user)
+                session.add(account)
+                await session.flush()
+                chat = Chat(
+                    account_id=account.id,
+                    telegram_chat_id=77,
+                    title="Архив",
+                    chat_type="private",
+                    available=False,
+                )
+                session.add(chat)
+                await session.flush()
+                item = Media(
+                    account_id=account.id,
+                    chat_id=chat.id,
+                    message_id=1,
+                    media_type="video",
+                    message_date=iso_date(DATE),
+                    telegram_document_id=9,
+                    is_deleted=True,
+                )
+                session.add(item)
+                await session.flush()
+                item.local_file_path = app.state.files.cache_key(item)
+                kept.add(item.local_file_path)
+    for name in kept | {"1-99-9", "abandoned.tmp", "tmp-old-upload", ".1-99-9.abort.deleted"}:
+        (downloads / name).write_bytes(b"test download")
+
+    async with running(config, FakeTelegram()):
+        assert {path.name for path in downloads.iterdir()} == kept
+        for name in kept:
+            assert (downloads / name).read_bytes() == b"test download"
+
+
+async def test_stream_reads_ahead_one_block_and_cancels_on_close(indexed, monkeypatch):
+    client, app, chat_id = indexed
+    items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    media_id = next(item["id"] for item in items if item["message_id"] == 7)
+    files = app.state.files
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    offsets = []
+
+    async def delayed_block(client, message, item, chat, offset):
+        offsets.append(offset)
+        if offset == BLOCK:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        return BYTES[offset : offset + BLOCK], message
+
+    monkeypatch.setattr(files, "block", delayed_block)
+    async with app.state.db.sessions() as session:
+        item, chat = await owned_media(session, app.state.telegram.account.id, media_id)
+    response = await files.response(item, chat, f"bytes=0-{BLOCK + 9}", False, False)
+    try:
+        assert await anext(response.body_iterator) == BYTES[:BLOCK]
+        await asyncio.wait_for(started.wait(), 1)
+        assert offsets == [0, BLOCK]
+    finally:
+        await response.body_iterator.aclose()
+    assert cancelled.is_set()
+
+
+@pytest.mark.parametrize(
+    ("spec_version", "disconnect_at"),
+    [("2.3", "http.response.body"), ("2.4", "http.response.body"), ("2.4", "http.response.start")],
+)
+async def test_stream_disconnect_releases_prefetch_slot(
+    indexed, monkeypatch, spec_version, disconnect_at
+):
+    client, app, chat_id = indexed
+    items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    media_id = next(item["id"] for item in items if item["message_id"] == 7)
+    files = app.state.files
+    fake = app.state.telegram.client
+    original_download = fake.iter_download
+    entered = asyncio.Event()
+    closed = asyncio.Event()
+    disconnected = asyncio.Event()
+    prefetch_task = None
+
+    @asynccontextmanager
+    async def slow_download(media, *, offset, **kwargs):
+        nonlocal prefetch_task
+        if offset == BLOCK:
+            async def chunks():
+                nonlocal prefetch_task
+                prefetch_task = asyncio.current_task()
+                entered.set()
+                await asyncio.Future()
+                yield b""
+
+            try:
+                yield chunks()
+            finally:
+                closed.set()
+        else:
+            async with original_download(media, offset=offset, **kwargs) as download:
+                yield download
+
+    monkeypatch.setattr(fake, "iter_download", slow_download)
+    request = client.build_request(
+        "GET", f"/api/media/{media_id}/stream", headers={"Range": f"bytes=0-{BLOCK + 9}"}
+    )
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": spec_version},
+        "http_version": "1.1",
+        "method": request.method,
+        "scheme": request.url.scheme,
+        "path": request.url.path,
+        "query_string": request.url.query,
+        "headers": [(name.lower(), value) for name, value in request.headers.raw],
+    }
+    request_read = False
+
+    async def receive():
+        nonlocal request_read
+        if not request_read:
+            request_read = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == disconnect_at and not disconnected.is_set():
+            await entered.wait()
+            disconnected.set()
+            if spec_version == "2.4":
+                raise OSError("test connection closed")
+
+    try:
+        async with asyncio.timeout(3):
+            if spec_version == "2.4":
+                with pytest.raises(OSError, match="test connection closed"):
+                    await app(scope, receive, send)
+            else:
+                await app(scope, receive, send)
+            assert disconnected.is_set()
+            assert closed.is_set()
+            async with AsyncExitStack() as stack:
+                for _ in range(4):
+                    await stack.enter_async_context(files.transfers)
+    finally:
+        if prefetch_task is not None and not prefetch_task.done():
+            prefetch_task.cancel()
+            await asyncio.gather(prefetch_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("protected", [False, True])
+async def test_stream_revalidates_attachment_before_using_cached_blocks(indexed, protected):
+    client, app, chat_id = indexed
+    items = (await client.get(f"/api/chats/{chat_id}/media")).json()["items"]
+    media_id = next(item["id"] for item in items if item["message_id"] == 7)
+    route = f"/api/media/{media_id}/stream"
+    headers = {"Range": "bytes=0-12"}
+    first = await client.get(route, headers=headers)
+    assert first.status_code == 206 and first.content == BYTES[:13]
+    files = app.state.files
+    async with app.state.db.sessions() as session:
+        item, _ = await owned_media(session, app.state.telegram.account.id, media_id)
+    key = f"file-{files.cache_key(item)}-0.bin"
+    assert await files.cache.get("chunks", key) == BYTES[:BLOCK]
+    fake = app.state.telegram.client
+    reads = fake.reads
+    changed = message(7, protected=protected)
+    if not protected:
+        changed.document.id += 1
+    fake.history[CHANNEL_ID] = [
+        changed if item.id == changed.id else item for item in fake.history[CHANNEL_ID]
+    ]
+    rejected = await client.get(route, headers=headers)
+    assert rejected.status_code == (403 if protected else 409)
+    assert "content-range" not in rejected.headers
+    assert rejected.content != BYTES[:13]
+    assert fake.reads == reads + 1
+    assert fake.offsets == [0]
 
 
 async def test_accounts_are_isolated_and_unavailable_chat(indexed):
@@ -570,6 +839,30 @@ async def test_cache_lru(tmp_path):
     assert DiskCache(tmp_path, 6).size == 6
     await cache.configure(0)
     assert cache.size == 0 and await cache.get("thumbnails", "one") is None
+
+
+async def test_cache_write_yields_to_the_event_loop(tmp_path, monkeypatch):
+    Config(data_dir=tmp_path).prepare()
+    cache = DiskCache(tmp_path, BLOCK)
+    started = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    write_bytes = type(tmp_path).write_bytes
+
+    def slow_write(path, data):
+        loop.call_soon_threadsafe(started.set)
+        release.wait(2)
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(type(tmp_path), "write_bytes", slow_write)
+    put = asyncio.create_task(cache.put("chunks", "block", bytes(BLOCK)))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        assert not put.done()
+    finally:
+        release.set()
+        await put
+    assert cache.size == BLOCK
 
 
 async def test_forum_topics_and_chat_scoping(app_context):

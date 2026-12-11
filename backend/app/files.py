@@ -1,17 +1,23 @@
 import asyncio
 import re
+import stat
 import tempfile
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
+from anyio import CancelScope
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 from telethon import errors, types
 
-from .db import Chat, Database, Media
+from .db import Chat, Database, LocalAnalysis, Media
 from .metadata import metadata
 from .telegram import Telegram
 
@@ -105,6 +111,33 @@ def image_type(data: bytes) -> str | None:
     return None
 
 
+async def disk_io(operation, *args, **kwargs):
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Finish the operation before releasing its lock or closing its file.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not worker.cancelled():
+            worker.exception()
+        raise
+
+
+@asynccontextmanager
+async def disk_open(opener, *args, **kwargs):
+    stack = ExitStack()
+    try:
+        yield await disk_io(lambda: stack.enter_context(opener(*args, **kwargs)))
+    finally:
+        await disk_io(stack.close)
+
+
 class DiskCache:
     def __init__(self, root: Path, budget: int):
         self.root = root
@@ -124,55 +157,64 @@ class DiskCache:
         for _, path, size in sorted(existing):
             self.entries[path] = size
             self.size += size
-        self.trim()
+        self._trim()
 
-    def trim(self):
+    def _remove_oldest(self):
+        path, size = next(iter(self.entries.items()))
+        path.unlink(missing_ok=True)
+        self.entries.popitem(last=False)
+        self.size -= size
+
+    def _trim(self):
         while self.entries and self.size > self.budget:
-            path, size = self.entries.popitem(last=False)
-            self.size -= size
-            path.unlink(missing_ok=True)
+            self._remove_oldest()
 
     async def get(self, bucket: str, key: str) -> bytes | None:
-        path = self.root / bucket / key
         async with self.lock:
-            if path not in self.entries:
-                return None
-            try:
-                data = path.read_bytes()
-                path.touch()
-            except FileNotFoundError:
-                self.size -= self.entries.pop(path)
-                return None
-            self.entries.move_to_end(path)
-            return data
+            return await disk_io(self._get, self.root / bucket / key)
+
+    def _get(self, path: Path) -> bytes | None:
+        if path not in self.entries:
+            return None
+        try:
+            data = path.read_bytes()
+            path.touch()
+        except FileNotFoundError:
+            self.size -= self.entries.pop(path)
+            return None
+        self.entries.move_to_end(path)
+        return data
 
     async def put(self, bucket: str, key: str, data: bytes) -> None:
-        path = self.root / bucket / key
         async with self.lock:
             if len(data) > self.budget:
                 return
-            tmp = path.with_suffix(".tmp")
-            try:
-                tmp.write_bytes(data)
-                tmp.replace(path)
-            finally:
-                tmp.unlink(missing_ok=True)
-            self.size -= self.entries.pop(path, 0)
-            self.entries[path] = len(data)
-            self.size += len(data)
-            self.trim()
+            await disk_io(self._put, self.root / bucket / key, data)
+
+    def _put(self, path: Path, data: bytes):
+        tmp = path.with_suffix(".tmp")
+        try:
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.size -= self.entries.pop(path, 0)
+        self.entries[path] = len(data)
+        self.size += len(data)
+        self._trim()
 
     async def configure(self, limit: int) -> None:
         async with self.lock:
             self.budget = limit
-            self.trim()
+            await disk_io(self._trim)
 
     async def clear(self) -> None:
         async with self.lock:
-            for path in self.entries:
-                path.unlink(missing_ok=True)
-            self.entries.clear()
-            self.size = 0
+            await disk_io(self._clear)
+
+    def _clear(self):
+        while self.entries:
+            self._remove_oldest()
 
 
 async def owned_media(session, account_id: int, media_id: int) -> tuple[Media, Chat]:
@@ -236,6 +278,40 @@ def select_thumbnail(message):
     return (smaller or visual[:1] or stripped or [None])[-1]
 
 
+class MediaStreamResponse(StreamingResponse):
+    def __init__(
+        self,
+        source: AsyncGenerator[bytes, None],
+        leading: bytes | None,
+        *,
+        status_code: int,
+        media_type: str,
+        headers: dict[str, str],
+    ):
+        self._source = source
+        self._chunks = self._iterate(leading)
+        super().__init__(self._chunks, status_code=status_code, media_type=media_type, headers=headers)
+
+    async def _iterate(self, leading: bytes | None) -> AsyncGenerator[bytes, None]:
+        try:
+            if leading is not None:
+                yield leading
+            async for chunk in self._source:
+                yield chunk
+        finally:
+            with CancelScope(shield=True):
+                await self._source.aclose()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                await self._chunks.aclose()
+                # The source is already primed even if sending the headers failed.
+                await self._source.aclose()
+
+
 class MediaFiles:
     def __init__(self, cache: DiskCache, db: Database, telegram: Telegram):
         self.cache = cache
@@ -243,6 +319,18 @@ class MediaFiles:
         self.telegram = telegram
         self.transfers = asyncio.Semaphore(4)
         self.key_locks = [asyncio.Lock() for _ in range(32)]
+        self.copy_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+    async def remove_orphaned_downloads(self) -> None:
+        query = select(Media.local_file_path).where(Media.local_file_path.is_not(None))
+        async with self.db.sessions() as session:
+            linked = {path for path in await session.scalars(query) if path is not None}
+        await disk_io(self._remove_orphaned_downloads, linked)
+
+    def _remove_orphaned_downloads(self, linked: set[str]) -> None:
+        for path in (self.cache.root / "downloads").iterdir():
+            if path.name not in linked and (path.is_symlink() or path.is_file()):
+                path.unlink(missing_ok=True)
 
     def check_account(self, account_id: int):
         account, client = self.telegram.authorized()
@@ -366,24 +454,40 @@ class MediaFiles:
 
     async def body(
         self, client, message, item: Media, chat: Chat, start: int, end: int | None
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes, None]:
         offset = start // BLOCK * BLOCK
-        while end is None or offset <= end:
-            self.check_account(item.account_id)
-            data, message = await self.block(client, message, item, chat, offset)
-            if not data:
-                if end is None:
-                    return
-                raise HTTPException(502, "Telegram вернул неполный файл.")
-            left = max(0, start - offset)
-            right = min(len(data), end - offset + 1) if end is not None else len(data)
-            if right > left:
-                yield data[left:right]
-            if len(data) < BLOCK:
-                if end is not None and offset + len(data) <= end:
+        pending = None
+        try:
+            while end is None or offset <= end:
+                self.check_account(item.account_id)
+                if pending is None:
+                    data, message = await self.block(client, message, item, chat, offset)
+                else:
+                    data, message = await pending
+                    pending = None
+                self.check_account(item.account_id)
+                if not data:
+                    if end is None:
+                        return
                     raise HTTPException(502, "Telegram вернул неполный файл.")
-                return
-            offset += BLOCK
+                next_offset = offset + BLOCK
+                if len(data) == BLOCK and end is not None and next_offset <= end:
+                    pending = asyncio.create_task(
+                        self.block(client, message, item, chat, next_offset)
+                    )
+                left = max(0, start - offset)
+                right = min(len(data), end - offset + 1) if end is not None else len(data)
+                if right > left:
+                    yield data[left:right]
+                if len(data) < BLOCK:
+                    if end is not None and offset + len(data) <= end:
+                        raise HTTPException(502, "Telegram вернул неполный файл.")
+                    return
+                offset = next_offset
+        finally:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     async def response(
         self, item: Media, chat: Chat, requested: str | None, download: bool, head: bool
@@ -412,12 +516,12 @@ class MediaFiles:
         local = self.cache.root / "downloads" / self.cache_key(item)
 
         async def local_body():
-            with local.open("rb") as file:
-                file.seek(start)
+            async with disk_open(local.open, "rb") as file:
+                await disk_io(file.seek, start)
                 remaining = (end - start + 1) if end is not None else None
                 while remaining is None or remaining > 0:
                     self.check_account(item.account_id)
-                    data = await asyncio.to_thread(
+                    data = await disk_io(
                         file.read, BLOCK if remaining is None else min(BLOCK, remaining)
                     )
                     if not data:
@@ -426,42 +530,68 @@ class MediaFiles:
                     if remaining is not None:
                         remaining -= len(data)
 
-        use_local = (
-            item.local_file_path
-            and local.is_file()
-            and (item.file_size is None or local.stat().st_size == item.file_size)
-        )
+        use_local = item.local_file_path and await disk_io(self.local_matches, local, item.file_size)
         body = local_body() if use_local else self.body(client, message, item, chat, start, end)
-        leading = await anext(body, None)
+        try:
+            leading = await anext(body, None)
+        except FileNotFoundError:
+            if not use_local:
+                raise
+            body = self.body(client, message, item, chat, start, end)
+            leading = await anext(body, None)
 
-        async def output():
-            try:
-                if leading is not None:
-                    yield leading
-                async for chunk in body:
-                    yield chunk
-            finally:
-                await body.aclose()
+        return MediaStreamResponse(body, leading, status_code=status, media_type=mime, headers=headers)
 
-        return StreamingResponse(output(), status_code=status, media_type=mime, headers=headers)
+    @staticmethod
+    def local_matches(path: Path, size: int | None) -> bool:
+        try:
+            return path.is_file() and (size is None or path.stat().st_size == size)
+        except FileNotFoundError:
+            return False
 
-    async def save(self, item: Media, chat: Chat) -> None:
+    async def update_copy(self, account_id: int, media_id: int, *, remove: bool) -> None:
+        async with self.copy_locks.setdefault(media_id, asyncio.Lock()):
+            self.check_account(account_id)
+            async with self.db.sessions() as session:
+                item, chat = await owned_media(session, account_id, media_id)
+            if remove:
+                await self._remove_copy(item)
+            else:
+                await self._save_copy(item, chat)
+
+    async def _save_copy(self, item: Media, chat: Chat) -> None:
         client, message = await self.live(item, chat)
         key = self.cache_key(item)
         target = self.cache.root / "downloads" / key
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
-            temp_path = Path(temporary.name)
+        if item.local_file_path == key and await disk_io(self.local_matches, target, item.file_size):
+            return
+        temp_path = None
+        replaced = False
+
+        def new_output():
+            nonlocal temp_path
+            output = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+            temp_path = Path(output.name)
+            return output
+
+        def install_copy():
+            nonlocal replaced
+            temp_path.replace(target)
+            replaced = True
+
         try:
-            with temp_path.open("wb") as output:
+            async with disk_open(new_output) as output:
                 end = item.file_size - 1 if item.file_size is not None else None
-                async for chunk in self.body(client, message, item, chat, 0, end):
-                    output.write(chunk)
+                async with aclosing(self.body(client, message, item, chat, 0, end)) as chunks:
+                    async for chunk in chunks:
+                        await disk_io(output.write, chunk)
             self.check_account(item.account_id)
             async with self.db.sessions.begin() as session:
                 result = await session.execute(
                     update(Media)
                     .where(
                         Media.id == item.id,
+                        Media.account_id == item.account_id,
                         Media.is_deleted.is_(False),
                         Media.telegram_document_id == item.telegram_document_id,
                     )
@@ -469,6 +599,69 @@ class MediaFiles:
                 )
                 if result.rowcount != 1:
                     raise HTTPException(409, "Вложение изменилось. Повторите запрос.")
-                temp_path.replace(target)
+                self.check_account(item.account_id)
+                await disk_io(install_copy)
+        except BaseException:
+            if replaced:
+                await disk_io(target.unlink, missing_ok=True)
+            raise
         finally:
-            temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                await disk_io(temp_path.unlink, missing_ok=True)
+
+    async def _remove_copy(self, item: Media) -> None:
+        key = item.local_file_path
+        if key is None:
+            return
+        target = self.cache.root / "downloads" / self.cache_key(item)
+        discarded = target.with_name(f".{target.name}.{uuid4().hex}.deleted")
+        try:
+            async with self.db.sessions.begin() as session:
+                updated = await session.execute(
+                    update(Media)
+                    .where(
+                        Media.id == item.id,
+                        Media.account_id == item.account_id,
+                        Media.is_deleted.is_(False),
+                        Media.local_file_path == key,
+                    )
+                    .values(local_file_path=None)
+                )
+                if updated.rowcount != 1:
+                    raise HTTPException(409, "Вложение изменилось. Повторите запрос.")
+                await session.execute(
+                    delete(LocalAnalysis).where(
+                        LocalAnalysis.media_id == item.id, LocalAnalysis.file_key == key
+                    )
+                )
+                self.check_account(item.account_id)
+                if target.name == key:
+                    try:
+                        await disk_io(target.replace, discarded)
+                    except FileNotFoundError:
+                        pass
+        except BaseException:
+            try:
+                await disk_io(discarded.replace, target)
+            except FileNotFoundError:
+                pass
+            raise
+        await disk_io(discarded.unlink, missing_ok=True)
+
+    async def downloads_bytes(self, account_id: int | None) -> int:
+        if account_id is None:
+            return 0
+        size = await disk_io(self._downloads_bytes, account_id)
+        self.check_account(account_id)
+        return size
+
+    def _downloads_bytes(self, account_id: int) -> int:
+        size = 0
+        for path in (self.cache.root / "downloads").glob(f"{account_id}-*"):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                size += info.st_size
+        return size

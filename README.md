@@ -210,7 +210,9 @@ uv run --locked pytest -q
 uv run --locked ruff check .
 cd ../frontend
 npm run lint
+npm test
 npm run build
+npm audit --omit=dev
 ```
 
 Проверено в Linux:

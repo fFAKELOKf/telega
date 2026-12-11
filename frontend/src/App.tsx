@@ -2,13 +2,11 @@ import {
   keepPreviousData,
   QueryClient,
   QueryClientProvider,
-  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import {
-  Archive,
   ArrowDown,
   ArrowUp,
   BarChart3,
@@ -19,7 +17,6 @@ import {
   Film,
   LayoutGrid,
   List,
-  LogOut,
   Menu,
   Moon,
   RefreshCw,
@@ -40,30 +37,19 @@ import { Gallery, MediaDetails, type View } from "./components/Gallery";
 import { AnalysisBatch, PreviewQueuePanel } from "./components/LocalAnalysis";
 import { Login } from "./components/Login";
 import {
-  activeJobs,
   BulkIndexing,
   IndexDialog,
-  type IndexOptions,
   IndexProgress,
   IndexQueueDialog,
-  openJobs,
-  SettingsDialog,
   StatsDialog,
   syncLabel,
-  useIndexJob,
 } from "./components/Panels";
+import { SettingsDialog } from "./components/SettingsDialog";
+import { Sidebar } from "./components/Sidebar";
 import { Button } from "./components/ui";
-import { chatTypes, formatNumber, mediaTypes, statusNames } from "./format";
-import type {
-  Account,
-  Auth,
-  Chat,
-  ChatPage,
-  Filters,
-  Job,
-  Media,
-  MediaPage,
-} from "./types";
+import { chatTypes, formatNumber, mediaTypes } from "./format";
+import type { Account, Auth, Chat, Filters, Media, MediaPage } from "./types";
+import { useChatIndexing } from "./useChatIndexing";
 
 const sortOptions = {
   date: "Дата отправки",
@@ -85,246 +71,6 @@ const viewOptions = [
 const pageSize = 120;
 // PageFilters in the API allows offsets through 10,000,000.
 const maxPage = Math.floor(10_000_000 / pageSize);
-
-function Avatar({ chat }: { chat: Chat }) {
-  const [failed, setFailed] = useState(false);
-  const initials = chat.title
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => Array.from(part)[0])
-    .join("")
-    .toUpperCase();
-  return (
-    <span className={`avatar avatar-${chat.id % 5}`} aria-hidden="true">
-      {failed ? (
-        initials || "?"
-      ) : (
-        <img
-          src={`/api/chats/${chat.id}/avatar`}
-          alt=""
-          loading="lazy"
-          onError={() => setFailed(true)}
-        />
-      )}
-    </span>
-  );
-}
-
-function Sidebar({
-  selected,
-  choose,
-  refresh,
-  refreshing,
-  open,
-  close,
-  account,
-  logout,
-  loggingOut,
-}: {
-  selected: number | null;
-  choose: (id: number | null) => void;
-  refresh: () => void;
-  refreshing: boolean;
-  open: boolean;
-  close: () => void;
-  account: Account;
-  logout: () => void;
-  loggingOut: boolean;
-}) {
-  const [search, setSearch] = useState("");
-  const [kind, setKind] = useState("");
-  const [scope, setScope] = useState<"active" | "favorites" | "archive">(
-    "active",
-  );
-  const q = useDeferredValue(search);
-  const results = useInfiniteQuery({
-    queryKey: ["chats", q, kind, scope],
-    queryFn: ({ pageParam, signal }) =>
-      request<ChatPage>(
-        `/chats${params({
-          q,
-          kind,
-          archived: scope === "favorites" ? undefined : scope === "archive",
-          favorite: scope === "favorites" || undefined,
-          offset: pageParam,
-        })}`,
-        { signal },
-      ),
-    initialPageParam: 0,
-    getNextPageParam: (page) => page.next_offset ?? undefined,
-    refetchInterval: 7000,
-  });
-  const chats = results.data?.pages.flatMap((page) => page.items) ?? [];
-  const name =
-    [account.first_name, account.last_name].filter(Boolean).join(" ") ||
-    account.username ||
-    "Telegram";
-
-  return (
-    <aside
-      className={`sidebar${open ? " sidebar-open" : ""}`}
-      aria-label="Чаты"
-    >
-      <div className="sidebar-top">
-        <div className="section-heading">
-          <h2>Чаты</h2>
-          <Button
-            variant="ghost"
-            size="icon"
-            disabled={refreshing}
-            onClick={refresh}
-            title="Обновить чаты"
-            aria-label="Обновить чаты"
-          >
-            <RefreshCw size={16} className={refreshing ? "spin" : ""} />
-          </Button>
-        </div>
-        <label className="search-box">
-          <Search size={17} />
-          <input
-            aria-label="Поиск чатов"
-            value={search}
-            maxLength={250}
-            placeholder="Поиск чатов"
-            onChange={(e) => setSearch(e.target.value)}
-          />
-        </label>
-        <div className="chat-tabs" aria-label="Разделы чатов">
-          <button
-            type="button"
-            aria-pressed={scope === "active"}
-            onClick={() => setScope("active")}
-          >
-            Все
-          </button>
-          <button
-            type="button"
-            aria-pressed={scope === "favorites"}
-            onClick={() => setScope("favorites")}
-          >
-            <Star size={13} /> Избранные
-          </button>
-          <button
-            type="button"
-            aria-pressed={scope === "archive"}
-            onClick={() => setScope("archive")}
-          >
-            <Archive size={13} /> Архив
-          </button>
-        </div>
-        <select
-          aria-label="Тип чата"
-          value={kind}
-          onChange={(e) => setKind(e.target.value)}
-        >
-          <option value="">Все типы чатов</option>
-          {Object.entries(chatTypes).map(([key, label]) => (
-            <option key={key} value={key}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </div>
-      <nav className="chat-list">
-        <button
-          className={`chat-row library-entry${selected === null ? " selected" : ""}`}
-          type="button"
-          aria-current={selected === null ? "true" : undefined}
-          onClick={() => {
-            choose(null);
-            close();
-          }}
-        >
-          <span className="avatar">
-            <Search size={18} />
-          </span>
-          <span className="chat-entry">
-            <strong>Все чаты</strong>
-            <small>Поиск по индексу</small>
-          </span>
-        </button>
-        {results.isPending && (
-          <p className="muted list-note">Загружаем чаты…</p>
-        )}
-        {results.isError && (
-          <p className="error list-note" role="alert">
-            {errorText(results.error)}
-          </p>
-        )}
-        {chats.length === 0 && !results.isPending && !results.isError && (
-          <p className="muted list-note">
-            {refreshing ? "Обновляем список…" : "Здесь пока нет чатов."}
-          </p>
-        )}
-        {chats.map((chat) => (
-          <button
-            className={`chat-row${selected === chat.id ? " selected" : ""}`}
-            type="button"
-            key={chat.id}
-            onClick={() => {
-              choose(chat.id);
-              close();
-            }}
-            aria-current={selected === chat.id ? "true" : undefined}
-          >
-            <Avatar chat={chat} />
-            <span className="chat-entry">
-              <strong>
-                {chat.title}
-                {chat.favorite && <Star size={12} fill="currentColor" />}
-              </strong>
-              <small>
-                {chatTypes[chat.chat_type]}
-                {chat.indexing_status !== "idle" && (
-                  <span
-                    className={`live-dot status-${chat.indexing_status}`}
-                    title={statusNames[chat.indexing_status]}
-                    aria-label={statusNames[chat.indexing_status]}
-                  />
-                )}
-              </small>
-            </span>
-            <span className="chat-count" title="Проиндексировано медиа">
-              {formatNumber(chat.media_count)}
-            </span>
-          </button>
-        ))}
-        {results.hasNextPage && (
-          <Button
-            variant="ghost"
-            className="load-chats"
-            onClick={() => void results.fetchNextPage()}
-            disabled={results.isFetchingNextPage}
-          >
-            Ещё чаты
-          </Button>
-        )}
-      </nav>
-      <div className="account">
-        <span className="account-avatar">
-          {Array.from(name)[0]?.toUpperCase()}
-        </span>
-        <div>
-          <strong>{name}</strong>
-          <small>
-            {account.username ? `@${account.username}` : "Аккаунт Telegram"}
-          </small>
-        </div>
-        <Button
-          variant="ghost"
-          size="icon"
-          title="Выйти"
-          aria-label="Выйти"
-          onClick={logout}
-          disabled={loggingOut}
-        >
-          <LogOut size={17} />
-        </Button>
-      </div>
-    </aside>
-  );
-}
 
 function Blank({
   title,
@@ -397,7 +143,6 @@ function Workspace({
   }
   const [error, setError] = useState("");
   const autoRefreshed = useRef(false);
-  const autoStarted = useRef(new Set<number>());
 
   const chatState = useQuery({
     queryKey: ["chat", selected],
@@ -406,9 +151,11 @@ function Workspace({
     refetchInterval: 5000,
   });
   const chat = chatState.data;
-  const job = useIndexJob(chat);
-  const working = !!job && activeJobs.has(job.status);
-  const busy = !!job && openJobs.has(job.status);
+  const { job, working, busy, start, starting, changeJob } = useChatIndexing(
+    chat,
+    setError,
+    () => setPanel(null),
+  );
 
   const media = useQuery({
     queryKey: [
@@ -456,53 +203,6 @@ function Workspace({
     refresh();
   }, [refresh]);
 
-  const { mutate: start, isPending: starting } = useMutation({
-    mutationFn: ({ id, options }: { id: number; options: IndexOptions }) =>
-      request<Job>(`/chats/${id}/index`, { method: "POST", body: options }),
-    onMutate: () => setError(""),
-    onSuccess: (result) => {
-      client.setQueryData(["job", result.id], result);
-      client.setQueryData<Chat>(
-        ["chat", result.chat_id],
-        (previous) => previous && { ...previous, job: result },
-      );
-      void client.invalidateQueries({ queryKey: ["chat", result.chat_id] });
-      setPanel(null);
-    },
-    onError: (failure) => setError(errorText(failure)),
-  });
-  useEffect(() => {
-    if (
-      chat &&
-      !chat.last_sync_at &&
-      chat.indexing_status === "idle" &&
-      !chat.job &&
-      !autoStarted.current.has(chat.id)
-    ) {
-      autoStarted.current.add(chat.id);
-      start({ id: chat.id, options: { mode: "full" } });
-    }
-  }, [chat, start]);
-  useEffect(() => {
-    if (job?.status === "done") {
-      void client.invalidateQueries({ queryKey: ["media", job.chat_id] });
-      void client.invalidateQueries({ queryKey: ["media", null] });
-      void client.invalidateQueries({ queryKey: ["chat", job.chat_id] });
-      void client.invalidateQueries({ queryKey: ["chats"] });
-    }
-  }, [client, job?.id, job?.chat_id, job?.status]);
-
-  const changeJob = useMutation({
-    mutationFn: ({ id, action }: { id: number; action: string }) =>
-      request<Job>(`/indexing/${id}/${action}`, { method: "POST" }),
-    onMutate: () => setError(""),
-    onSuccess: (state) => {
-      client.setQueryData(["job", state.id], state);
-      void client.invalidateQueries({ queryKey: ["chat", state.chat_id] });
-      void client.invalidateQueries({ queryKey: ["chats"] });
-    },
-    onError: (failure) => setError(errorText(failure)),
-  });
   const favorite = useMutation({
     mutationFn: (target: Chat) =>
       request(`/chats/${target.id}`, {

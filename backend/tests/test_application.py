@@ -6,6 +6,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from stat import S_IMODE
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -585,6 +586,30 @@ async def test_cache_lru(tmp_path):
     assert DiskCache(tmp_path, 6).size == 6
     await cache.configure(0)
     assert cache.size == 0 and await cache.get("thumbnails", "one") is None
+
+
+async def test_cache_write_yields_to_the_event_loop(tmp_path, monkeypatch):
+    Config(data_dir=tmp_path).prepare()
+    cache = DiskCache(tmp_path, BLOCK)
+    started = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    write_bytes = type(tmp_path).write_bytes
+
+    def slow_write(path, data):
+        loop.call_soon_threadsafe(started.set)
+        release.wait(2)
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(type(tmp_path), "write_bytes", slow_write)
+    put = asyncio.create_task(cache.put("chunks", "block", bytes(BLOCK)))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        assert not put.done()
+    finally:
+        release.set()
+        await put
+    assert cache.size == BLOCK
 
 
 async def test_forum_topics_and_chat_scoping(app_context):

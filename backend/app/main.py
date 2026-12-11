@@ -50,7 +50,9 @@ def create_app(config: Config | None = None, telegram_factory=None) -> FastAPI:
         async with db.sessions() as session:
             saved = await session.get(Setting, "cache")
         cache_mb = saved.value["cache_mb"] if saved else config.cache_mb
-        app.state.cache = DiskCache(config.data_dir, max(0, min(cache_mb, 8192)) * 1048576)
+        app.state.cache = await asyncio.to_thread(
+            DiskCache, config.data_dir, max(0, min(cache_mb, 8192)) * 1048576
+        )
         telegram = (
             Telegram(config, db, telegram_factory) if telegram_factory else Telegram(config, db)
         )

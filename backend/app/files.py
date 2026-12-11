@@ -3,6 +3,7 @@ import re
 import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -105,6 +106,33 @@ def image_type(data: bytes) -> str | None:
     return None
 
 
+async def disk_io(operation, *args, **kwargs):
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Finish the operation before releasing its lock or closing its file.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not worker.cancelled():
+            worker.exception()
+        raise
+
+
+@asynccontextmanager
+async def disk_open(opener, *args, **kwargs):
+    stack = ExitStack()
+    try:
+        yield await disk_io(lambda: stack.enter_context(opener(*args, **kwargs)))
+    finally:
+        await disk_io(stack.close)
+
+
 class DiskCache:
     def __init__(self, root: Path, budget: int):
         self.root = root
@@ -124,55 +152,64 @@ class DiskCache:
         for _, path, size in sorted(existing):
             self.entries[path] = size
             self.size += size
-        self.trim()
+        self._trim()
 
-    def trim(self):
+    def _remove_oldest(self):
+        path, size = next(iter(self.entries.items()))
+        path.unlink(missing_ok=True)
+        self.entries.popitem(last=False)
+        self.size -= size
+
+    def _trim(self):
         while self.entries and self.size > self.budget:
-            path, size = self.entries.popitem(last=False)
-            self.size -= size
-            path.unlink(missing_ok=True)
+            self._remove_oldest()
 
     async def get(self, bucket: str, key: str) -> bytes | None:
-        path = self.root / bucket / key
         async with self.lock:
-            if path not in self.entries:
-                return None
-            try:
-                data = path.read_bytes()
-                path.touch()
-            except FileNotFoundError:
-                self.size -= self.entries.pop(path)
-                return None
-            self.entries.move_to_end(path)
-            return data
+            return await disk_io(self._get, self.root / bucket / key)
+
+    def _get(self, path: Path) -> bytes | None:
+        if path not in self.entries:
+            return None
+        try:
+            data = path.read_bytes()
+            path.touch()
+        except FileNotFoundError:
+            self.size -= self.entries.pop(path)
+            return None
+        self.entries.move_to_end(path)
+        return data
 
     async def put(self, bucket: str, key: str, data: bytes) -> None:
-        path = self.root / bucket / key
         async with self.lock:
             if len(data) > self.budget:
                 return
-            tmp = path.with_suffix(".tmp")
-            try:
-                tmp.write_bytes(data)
-                tmp.replace(path)
-            finally:
-                tmp.unlink(missing_ok=True)
-            self.size -= self.entries.pop(path, 0)
-            self.entries[path] = len(data)
-            self.size += len(data)
-            self.trim()
+            await disk_io(self._put, self.root / bucket / key, data)
+
+    def _put(self, path: Path, data: bytes):
+        tmp = path.with_suffix(".tmp")
+        try:
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.size -= self.entries.pop(path, 0)
+        self.entries[path] = len(data)
+        self.size += len(data)
+        self._trim()
 
     async def configure(self, limit: int) -> None:
         async with self.lock:
             self.budget = limit
-            self.trim()
+            await disk_io(self._trim)
 
     async def clear(self) -> None:
         async with self.lock:
-            for path in self.entries:
-                path.unlink(missing_ok=True)
-            self.entries.clear()
-            self.size = 0
+            await disk_io(self._clear)
+
+    def _clear(self):
+        while self.entries:
+            self._remove_oldest()
 
 
 async def owned_media(session, account_id: int, media_id: int) -> tuple[Media, Chat]:
@@ -412,12 +449,12 @@ class MediaFiles:
         local = self.cache.root / "downloads" / self.cache_key(item)
 
         async def local_body():
-            with local.open("rb") as file:
-                file.seek(start)
+            async with disk_open(local.open, "rb") as file:
+                await disk_io(file.seek, start)
                 remaining = (end - start + 1) if end is not None else None
                 while remaining is None or remaining > 0:
                     self.check_account(item.account_id)
-                    data = await asyncio.to_thread(
+                    data = await disk_io(
                         file.read, BLOCK if remaining is None else min(BLOCK, remaining)
                     )
                     if not data:
@@ -426,11 +463,7 @@ class MediaFiles:
                     if remaining is not None:
                         remaining -= len(data)
 
-        use_local = (
-            item.local_file_path
-            and local.is_file()
-            and (item.file_size is None or local.stat().st_size == item.file_size)
-        )
+        use_local = item.local_file_path and await disk_io(self.local_matches, local, item.file_size)
         body = local_body() if use_local else self.body(client, message, item, chat, start, end)
         leading = await anext(body, None)
 
@@ -445,17 +478,30 @@ class MediaFiles:
 
         return StreamingResponse(output(), status_code=status, media_type=mime, headers=headers)
 
+    @staticmethod
+    def local_matches(path: Path, size: int | None) -> bool:
+        try:
+            return path.is_file() and (size is None or path.stat().st_size == size)
+        except FileNotFoundError:
+            return False
+
     async def save(self, item: Media, chat: Chat) -> None:
         client, message = await self.live(item, chat)
         key = self.cache_key(item)
         target = self.cache.root / "downloads" / key
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
-            temp_path = Path(temporary.name)
+        temp_path = None
+
+        def new_output():
+            nonlocal temp_path
+            output = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+            temp_path = Path(output.name)
+            return output
+
         try:
-            with temp_path.open("wb") as output:
+            async with disk_open(new_output) as output:
                 end = item.file_size - 1 if item.file_size is not None else None
                 async for chunk in self.body(client, message, item, chat, 0, end):
-                    output.write(chunk)
+                    await disk_io(output.write, chunk)
             self.check_account(item.account_id)
             async with self.db.sessions.begin() as session:
                 result = await session.execute(
@@ -469,6 +515,7 @@ class MediaFiles:
                 )
                 if result.rowcount != 1:
                     raise HTTPException(409, "Вложение изменилось. Повторите запрос.")
-                temp_path.replace(target)
+                await disk_io(temp_path.replace, target)
         finally:
-            temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                await disk_io(temp_path.unlink, missing_ok=True)

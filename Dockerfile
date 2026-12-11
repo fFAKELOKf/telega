@@ -11,7 +11,7 @@ RUN --mount=type=secret,id=proxy_ca \
 COPY frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim-bookworm
+FROM python:3.13-slim-bookworm
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     set -eu; \
     if [ -s /run/secrets/proxy_ca ]; then \
